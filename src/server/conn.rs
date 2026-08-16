@@ -8,7 +8,9 @@ use tokio::sync::mpsc;
 use tokio_rustls::rustls::ServerConfig as TlsServerConfig;
 use tokio_rustls::TlsAcceptor;
 
-use super::state::{ChannelError, ChannelInfo, ServerState, TcpTunnelMode, UserInfo, VoiceMetrics};
+use super::state::{
+    ChannelError, ChannelInfo, ServerState, TcpTunnelMode, UdpCryptUpdate, UserInfo, VoiceMetrics,
+};
 use crate::crypto::ocb2::CryptStateOcb2;
 use crate::messages::{read_envelope, write_message, MumbleMessage, PROTOCOL_VERSION};
 use crate::proto::mumble::permission_denied::DenyType as PermissionDenyType;
@@ -165,43 +167,24 @@ pub async fn handle_connection(
                 }
             }
             Ok(MumbleMessage::CryptSetup(req)) => {
-                let mut cs = _state
-                    .get_crypt(session)
-                    .await
-                    .unwrap_or(create_and_store_crypt(session, &_state).await);
-
-                let mut updated = false;
-
-                if let Some(key) = req.key.as_ref() {
-                    if key.len() == 16 {
-                        cs.key.copy_from_slice(&key[..16]);
-                        updated = true;
-                    } else {
-                        tracing::debug!(session, "server: ignoring short crypt key");
-                    }
-                }
-
-                if let Some(server) = req.server_nonce.as_ref() {
-                    if server.len() == 16 {
-                        cs.server_nonce.copy_from_slice(&server[..16]);
-                        updated = true;
-                    } else {
-                        tracing::debug!(session, "server: ignoring short server nonce");
-                    }
-                }
-
-                if let Some(client) = req.client_nonce.as_ref() {
-                    if client.len() == 16 {
-                        cs.client_nonce.copy_from_slice(&client[..16]);
-                        updated = true;
-                    } else {
-                        tracing::debug!(session, "server: ignoring short client nonce");
-                    }
-                }
-
-                if updated {
-                    _state.set_crypt(session, cs).await;
-                }
+                let cs = match _state.get_crypt(session).await {
+                    Some(cs) => cs,
+                    None => create_and_store_crypt(session, &_state).await,
+                };
+                let update = UdpCryptUpdate {
+                    key: parse_crypt_field(req.key.as_deref(), session, "key"),
+                    server_nonce: parse_crypt_field(
+                        req.server_nonce.as_deref(),
+                        session,
+                        "server nonce",
+                    ),
+                    client_nonce: parse_crypt_field(
+                        req.client_nonce.as_deref(),
+                        session,
+                        "client nonce",
+                    ),
+                };
+                let cs = _state.update_crypt(session, update).await.unwrap_or(cs);
 
                 if req.client_nonce.is_none() {
                     let resp = CryptSetup {
@@ -725,6 +708,20 @@ async fn send_voice_payload(
     }
 }
 
+fn parse_crypt_field(
+    value: Option<&[u8]>,
+    session: super::state::SessionId,
+    field: &str,
+) -> Option<[u8; 16]> {
+    value.and_then(|value| match value.try_into() {
+        Ok(value) => Some(value),
+        Err(_) => {
+            tracing::debug!(session, field, "server: ignoring invalid crypt field");
+            None
+        }
+    })
+}
+
 fn rand_nonce() -> [u8; 16] {
     let mut n = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut n);
@@ -828,7 +825,7 @@ async fn try_handle_unencrypted_ping(
     data: &[u8],
     addr: SocketAddr,
 ) -> Result<bool, String> {
-    if data.is_empty() {
+    if data.is_empty() || state.session_by_udp_addr(&addr).await.is_some() {
         return Ok(false);
     }
 
@@ -1142,6 +1139,22 @@ mod udp_probe_tests {
         )
         .await
         .unwrap();
+        assert!(!handled);
+        assert_no_udp_reply(&client_sock).await;
+    }
+
+    #[tokio::test]
+    async fn does_not_treat_paired_zero_prefix_packet_as_probe() {
+        let state = default_state();
+        let server_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = client_sock.local_addr().unwrap();
+        state.set_udp_pair(1, addr).await;
+
+        let handled = try_handle_unencrypted_ping(&state, &server_sock, &[0; 12], addr)
+            .await
+            .unwrap();
+
         assert!(!handled);
         assert_no_udp_reply(&client_sock).await;
     }

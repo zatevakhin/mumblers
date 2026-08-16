@@ -140,6 +140,13 @@ pub struct UdpCrypt {
     pub client_nonce: [u8; 16],
 }
 
+#[derive(Debug, Default)]
+pub(super) struct UdpCryptUpdate {
+    pub key: Option<[u8; 16]>,
+    pub server_nonce: Option<[u8; 16]>,
+    pub client_nonce: Option<[u8; 16]>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct VoiceStats {
     pub packets: u64,
@@ -470,24 +477,57 @@ impl ServerState {
     }
 
     pub async fn set_crypt(&self, session: SessionId, c: UdpCrypt) {
-        let key = c.key;
-        let server_nonce = c.server_nonce;
-        let client_nonce = c.client_nonce;
-        let entry = {
-            let mut g = self.inner.write().await;
-            g.crypt.insert(session, c);
-            g.voice_stats.entry(session).or_default();
-            g.crypt_states
-                .entry(session)
-                .or_insert_with(|| {
-                    let mut cs = CryptStateOcb2::new();
-                    cs.set_key(&key, &server_nonce, &client_nonce);
-                    Arc::new(tokio::sync::Mutex::new(cs))
-                })
-                .clone()
-        };
+        let mut g = self.inner.write().await;
+        let entry = g
+            .crypt_states
+            .entry(session)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(CryptStateOcb2::new())))
+            .clone();
         let mut guard = entry.lock().await;
-        guard.set_key(&key, &server_nonce, &client_nonce);
+        guard.set_key(&c.key, &c.server_nonce, &c.client_nonce);
+        g.crypt.insert(session, c);
+        g.voice_stats.entry(session).or_default();
+    }
+
+    pub(super) async fn update_crypt(
+        &self,
+        session: SessionId,
+        update: UdpCryptUpdate,
+    ) -> Option<UdpCrypt> {
+        let mut g = self.inner.write().await;
+        let current = g.crypt.get(&session).copied()?;
+        let entry = g.crypt_states.get(&session)?.clone();
+
+        let mut next = current;
+        if let Some(key) = update.key {
+            next.key = key;
+        }
+        if let Some(server_nonce) = update.server_nonce {
+            next.server_nonce = server_nonce;
+        }
+        if let Some(client_nonce) = update.client_nonce {
+            next.client_nonce = client_nonce;
+        }
+
+        let key_changed = update.key.is_some() && next.key != current.key;
+        let server_nonce_changed = update.server_nonce.is_some()
+            && (update.key.is_none() || next.server_nonce != current.server_nonce);
+        let client_nonce_changed = update.client_nonce.is_some()
+            && (update.key.is_none() || next.client_nonce != current.client_nonce);
+
+        let mut guard = entry.lock().await;
+        if key_changed {
+            guard.set_key(&next.key, &next.server_nonce, &next.client_nonce);
+        } else {
+            if server_nonce_changed {
+                guard.set_encrypt_iv(&next.server_nonce);
+            }
+            if client_nonce_changed {
+                guard.set_decrypt_iv(&next.client_nonce);
+            }
+        }
+        g.crypt.insert(session, next);
+        Some(next)
     }
 
     pub async fn get_crypt(&self, session: SessionId) -> Option<UdpCrypt> {
@@ -779,6 +819,154 @@ mod tests {
 
     fn test_state() -> ServerState {
         ServerState::new(ServerConfig::default())
+    }
+
+    fn test_crypt() -> UdpCrypt {
+        UdpCrypt {
+            key: [1; 16],
+            server_nonce: [2; 16],
+            client_nonce: [3; 16],
+        }
+    }
+
+    async fn advance_crypt_directions(
+        state: &ServerState,
+        session: SessionId,
+        crypt: UdpCrypt,
+    ) -> (Vec<u8>, [u8; 16], [u8; 16]) {
+        let mut client = CryptStateOcb2::new();
+        client.set_key(&crypt.key, &crypt.client_nonce, &crypt.server_nonce);
+        let _ = client.encrypt(b"first inbound packet").unwrap();
+        let second_inbound = client.encrypt(b"second inbound packet").unwrap();
+
+        let entry = state.crypt_state(session).await.unwrap();
+        let mut live = entry.lock().await;
+        live.encrypt(b"outbound packet").unwrap();
+        live.decrypt(&second_inbound).unwrap();
+        let encrypt_iv = live.encrypt_iv();
+        let decrypt_iv = live.decrypt_iv();
+        assert_ne!(encrypt_iv, crypt.server_nonce);
+        assert_ne!(decrypt_iv, crypt.client_nonce);
+        (second_inbound, encrypt_iv, decrypt_iv)
+    }
+
+    #[tokio::test]
+    async fn identical_full_crypt_echo_preserves_advanced_ivs() {
+        let state = test_state();
+        let session = state.alloc_session().await;
+        let crypt = test_crypt();
+        state.set_crypt(session, crypt).await;
+        let (_, encrypt_iv, decrypt_iv) = advance_crypt_directions(&state, session, crypt).await;
+
+        let updated = state
+            .update_crypt(
+                session,
+                UdpCryptUpdate {
+                    key: Some(crypt.key),
+                    client_nonce: Some(crypt.client_nonce),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(updated.key, crypt.key);
+        assert_eq!(updated.client_nonce, crypt.client_nonce);
+        let entry = state.crypt_state(session).await.unwrap();
+        let live = entry.lock().await;
+        assert_eq!(live.encrypt_iv(), encrypt_iv);
+        assert_eq!(live.decrypt_iv(), decrypt_iv);
+    }
+
+    #[tokio::test]
+    async fn client_nonce_resync_resets_only_decrypt_direction() {
+        let state = test_state();
+        let session = state.alloc_session().await;
+        let crypt = test_crypt();
+        state.set_crypt(session, crypt).await;
+        let (second_inbound, encrypt_iv, _) =
+            advance_crypt_directions(&state, session, crypt).await;
+
+        state
+            .update_crypt(
+                session,
+                UdpCryptUpdate {
+                    client_nonce: Some(crypt.client_nonce),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let entry = state.crypt_state(session).await.unwrap();
+        let mut live = entry.lock().await;
+        assert_eq!(live.encrypt_iv(), encrypt_iv);
+        assert_eq!(live.decrypt_iv(), crypt.client_nonce);
+        assert_eq!(
+            live.decrypt(&second_inbound).unwrap(),
+            b"second inbound packet"
+        );
+    }
+
+    #[tokio::test]
+    async fn server_nonce_resync_resets_only_encrypt_direction() {
+        let state = test_state();
+        let session = state.alloc_session().await;
+        let crypt = test_crypt();
+        state.set_crypt(session, crypt).await;
+        let (_, _, decrypt_iv) = advance_crypt_directions(&state, session, crypt).await;
+
+        state
+            .update_crypt(
+                session,
+                UdpCryptUpdate {
+                    server_nonce: Some(crypt.server_nonce),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let entry = state.crypt_state(session).await.unwrap();
+        let live = entry.lock().await;
+        assert_eq!(live.encrypt_iv(), crypt.server_nonce);
+        assert_eq!(live.decrypt_iv(), decrypt_iv);
+    }
+
+    #[tokio::test]
+    async fn changed_key_resets_both_directions_with_updated_nonces() {
+        let state = test_state();
+        let session = state.alloc_session().await;
+        let crypt = test_crypt();
+        state.set_crypt(session, crypt).await;
+        advance_crypt_directions(&state, session, crypt).await;
+
+        let replacement = UdpCrypt {
+            key: [4; 16],
+            server_nonce: [5; 16],
+            client_nonce: [6; 16],
+        };
+        let updated = state
+            .update_crypt(
+                session,
+                UdpCryptUpdate {
+                    key: Some(replacement.key),
+                    server_nonce: Some(replacement.server_nonce),
+                    client_nonce: Some(replacement.client_nonce),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(updated.key, replacement.key);
+        assert_eq!(updated.server_nonce, replacement.server_nonce);
+        assert_eq!(updated.client_nonce, replacement.client_nonce);
+        assert_eq!(state.get_crypt(session).await.unwrap().key, replacement.key);
+        let entry = state.crypt_state(session).await.unwrap();
+        let live = entry.lock().await;
+        assert_eq!(live.raw_key(), replacement.key);
+        assert_eq!(live.encrypt_iv(), replacement.server_nonce);
+        assert_eq!(live.decrypt_iv(), replacement.client_nonce);
     }
 
     #[tokio::test]
