@@ -6,7 +6,7 @@ use mumblers::{
     server::{ChannelConfig, MumbleServer, ServerConfig},
     ConnectionConfig, MumbleConnection, MumbleEvent,
 };
-use tokio::time::{sleep, Duration};
+use tokio::time::Duration;
 
 async fn start_server() -> (u16, tokio::task::JoinHandle<()>) {
     let mut cfg = ServerConfig {
@@ -63,7 +63,6 @@ async fn full_stack_text_and_udp() {
         .ok();
 
     let (port, _handle) = start_server().await;
-    sleep(Duration::from_millis(200)).await;
 
     let cfg_a = ConnectionConfig::builder("127.0.0.1")
         .port(port)
@@ -86,10 +85,6 @@ async fn full_stack_text_and_udp() {
     a.connect().await.expect("alice connect");
     b.connect().await.expect("bob connect");
 
-    // Allow initial handshake and UDP bootstrap
-    sleep(Duration::from_secs(1)).await;
-
-    // Wait until both clients report ServerSync so we know handshake is complete
     let a_session = a.state().await.session_id.expect("alice session");
     let b_session = b.state().await.session_id.expect("bob session");
     assert!(
@@ -108,10 +103,12 @@ async fn full_stack_text_and_udp() {
         .is_some(),
         "bob should receive ServerSync"
     );
-
-    // Clear any leftover handshake events before sending messages
-    while b_events.try_recv().is_ok() {}
-    while a_events.try_recv().is_ok() {}
+    a.wait_for_udp_ready(Some(Duration::from_secs(5)))
+        .await
+        .expect("alice udp ready");
+    b.wait_for_udp_ready(Some(Duration::from_secs(5)))
+        .await
+        .expect("bob udp ready");
 
     let games_channel_id = {
         let state = a.state().await;
@@ -130,70 +127,83 @@ async fn full_stack_text_and_udp() {
             .channel_id
     };
 
-    let mut bob_observe_alice_rx = b.subscribe_events();
-    while bob_observe_alice_rx.try_recv().is_ok() {}
-
-    // TODO(issue): Flaky – server sometimes drops Alice's self UserState echo during channel move.
+    while a_events.try_recv().is_ok() {}
+    while b_events.try_recv().is_ok() {}
+    a.join_channel_by_name("Games")
+        .await
+        .expect("alice join games");
     assert!(
-        join_channel_and_wait(
-            &a,
-            "Games",
-            games_channel_id,
-            a_session,
-            Duration::from_secs(5)
-        )
-        .await,
+        wait_for_event(&mut a_events, Duration::from_secs(5), |ev| matches!(
+            ev,
+            MumbleEvent::UserState(user)
+                if user.session == Some(a_session)
+                    && user.channel_id == Some(games_channel_id)
+        ))
+        .await
+        .is_some(),
         "alice should see her own channel update"
     );
-    // TODO(issue): Same flake – Bob can miss Alice's move event when the echo is lost.
     assert!(
-        wait_for_event(
-            &mut bob_observe_alice_rx,
-            Duration::from_secs(5),
-            |ev| matches!(
-                ev,
-                MumbleEvent::UserState(user)
-                    if user.session == Some(a_session)
-                        && user.channel_id == Some(games_channel_id)
-            )
-        )
+        wait_for_event(&mut b_events, Duration::from_secs(5), |ev| matches!(
+            ev,
+            MumbleEvent::UserState(user)
+                if user.session == Some(a_session)
+                    && user.channel_id == Some(games_channel_id)
+        ))
         .await
         .is_some(),
         "bob should observe alice moving to games"
     );
+    assert_eq!(
+        a.state().await.user_channel(a_session),
+        Some(games_channel_id),
+        "alice should record her own move to games"
+    );
+    assert_eq!(
+        b.state().await.user_channel(a_session),
+        Some(games_channel_id),
+        "bob should record alice moving to games"
+    );
 
-    let mut alice_observe_bob_rx = a.subscribe_events();
-    while alice_observe_bob_rx.try_recv().is_ok() {}
-
+    while b_events.try_recv().is_ok() {}
+    while a_events.try_recv().is_ok() {}
+    b.join_channel_by_name("Games")
+        .await
+        .expect("bob join games");
     assert!(
-        join_channel_and_wait(
-            &b,
-            "Games",
-            games_channel_id,
-            b_session,
-            Duration::from_secs(5)
-        )
-        .await,
+        wait_for_event(&mut b_events, Duration::from_secs(5), |ev| matches!(
+            ev,
+            MumbleEvent::UserState(user)
+                if user.session == Some(b_session)
+                    && user.channel_id == Some(games_channel_id)
+        ))
+        .await
+        .is_some(),
         "bob should see his own channel update"
     );
     assert!(
-        wait_for_event(
-            &mut alice_observe_bob_rx,
-            Duration::from_secs(5),
-            |ev| matches!(
-                ev,
-                MumbleEvent::UserState(user)
-                    if user.session == Some(b_session)
-                        && user.channel_id == Some(games_channel_id)
-            )
-        )
+        wait_for_event(&mut a_events, Duration::from_secs(5), |ev| matches!(
+            ev,
+            MumbleEvent::UserState(user)
+                if user.session == Some(b_session)
+                    && user.channel_id == Some(games_channel_id)
+        ))
         .await
         .is_some(),
         "alice should observe bob moving to games"
     );
+    assert_eq!(
+        b.state().await.user_channel(b_session),
+        Some(games_channel_id),
+        "bob should record his own move to games"
+    );
+    assert_eq!(
+        a.state().await.user_channel(b_session),
+        Some(games_channel_id),
+        "alice should record bob moving to games"
+    );
 
     while a_events.try_recv().is_ok() {}
-
     a.join_channel_by_name("AFK")
         .await
         .expect("alice attempt afk");
@@ -205,106 +215,47 @@ async fn full_stack_text_and_udp() {
         .is_some(),
         "alice should receive PermissionDenied for AFK"
     );
-    {
-        let state = a.state().await;
-        assert_eq!(
-            state.user_channel(a_session),
-            Some(games_channel_id),
-            "alice should remain in games"
-        );
-    }
-
-    // Channel text message (retry a few times if the queue is flooded by UDP events)
-    let mut channel_ok = false;
-    for attempt in 0..5 {
-        let mut rx = b.subscribe_events();
-        while rx.try_recv().is_ok() {}
-        a.send_channel_message_by_name("Games", "hello from alice".to_string())
-            .await
-            .expect("alice text");
-        if wait_for_event(
-            &mut rx,
-            Duration::from_secs(5),
-            |ev| matches!(ev, MumbleEvent::TextMessage(msg) if msg.message == "hello from alice"),
-        )
-        .await
-        .is_some()
-        {
-            channel_ok = true;
-            break;
-        }
-        tracing::warn!(attempt, "channel text not received, retrying");
-        sleep(Duration::from_millis(200)).await;
-    }
-    assert!(channel_ok, "bob should receive channel text");
-
-    // Private message (same approach)
-    let mut whisper_ok = false;
-    for attempt in 0..5 {
-        let mut rx = b.subscribe_events();
-        while rx.try_recv().is_ok() {}
-        let b_session = b.state().await.session_id.expect("bob session");
-        a.send_private_message(b_session, "whisper from alice".to_string())
-            .await
-            .expect("alice whisper");
-        if wait_for_event(
-            &mut rx,
-            Duration::from_secs(5),
-            |ev| matches!(ev, MumbleEvent::TextMessage(msg) if msg.message == "whisper from alice"),
-        )
-        .await
-        .is_some()
-        {
-            whisper_ok = true;
-            break;
-        }
-        tracing::warn!(attempt, "private whisper not received, retrying");
-        sleep(Duration::from_millis(200)).await;
-    }
-    assert!(whisper_ok, "bob should receive text message");
-
-    assert!(
-        b.state().await.udp.is_some(),
-        "bob should have CryptSetup state"
+    assert_eq!(
+        a.state().await.user_channel(a_session),
+        Some(games_channel_id),
+        "alice should remain in games"
     );
 
-    // UDP keepalive check (best effort)
-    let mut udp_rx = a.subscribe_events();
-    while udp_rx.try_recv().is_ok() {}
-    if wait_for_event(&mut udp_rx, Duration::from_secs(5), |ev| {
-        matches!(ev, MumbleEvent::UdpPing(_))
-    })
-    .await
-    .is_none()
-    {
-        let state = a.state().await;
-        assert!(state.udp.is_some(), "alice UDP state should be initialized");
-    }
-}
-
-async fn join_channel_and_wait(
-    conn: &MumbleConnection,
-    channel_name: &str,
-    channel_id: u32,
-    session: u32,
-    timeout: Duration,
-) -> bool {
-    let mut rx = conn.subscribe_events();
-    while rx.try_recv().is_ok() {}
-    conn.join_channel_by_name(channel_name)
+    while b_events.try_recv().is_ok() {}
+    a.send_channel_message_by_name("Games", "hello from alice".to_string())
         .await
-        .expect("join channel");
-    let observed = wait_for_event(&mut rx, timeout, |ev| {
-        matches!(
+        .expect("alice text");
+    assert!(
+        wait_for_event(&mut b_events, Duration::from_secs(5), |ev| matches!(
             ev,
-            MumbleEvent::UserState(user)
-                if user.session == Some(session) && user.channel_id == Some(channel_id)
-        )
-    })
-    .await
-    .is_some();
-    if !observed {
-        tracing::warn!(session, channel_id, "join_channel_and_wait timed out");
-    }
-    observed
+            MumbleEvent::TextMessage(msg)
+                if msg.actor == Some(a_session)
+                    && msg.session.is_empty()
+                    && msg.channel_id == [games_channel_id]
+                    && msg.tree_id.is_empty()
+                    && msg.message == "hello from alice"
+        ))
+        .await
+        .is_some(),
+        "bob should receive channel text"
+    );
+
+    while b_events.try_recv().is_ok() {}
+    a.send_private_message(b_session, "whisper from alice".to_string())
+        .await
+        .expect("alice whisper");
+    assert!(
+        wait_for_event(&mut b_events, Duration::from_secs(5), |ev| matches!(
+            ev,
+            MumbleEvent::TextMessage(msg)
+                if msg.actor == Some(a_session)
+                    && msg.session == [b_session]
+                    && msg.channel_id.is_empty()
+                    && msg.tree_id.is_empty()
+                    && msg.message == "whisper from alice"
+        ))
+        .await
+        .is_some(),
+        "bob should receive private text"
+    );
 }
