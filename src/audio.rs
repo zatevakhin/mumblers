@@ -351,15 +351,27 @@ pub struct SoundChunk {
     pub target_playback_time: Instant,
     /// Duration of the PCM slice.
     pub duration: Duration,
+    /// True when this valid PCM chunk explicitly terminates its audio stream.
+    ///
+    /// This compatibility-visible field is preserved from [`VoicePacket`] so callers can
+    /// observe the boundary after decoding. A terminal chunk is emitted normally and once.
+    pub is_terminator: bool,
+}
+
+#[cfg(feature = "audio")]
+struct QueuedChunk {
+    epoch: u64,
+    chunk: SoundChunk,
 }
 
 /// Jitter-buffer queue that mirrors pymumble's receive-side ordering logic.
 #[cfg(feature = "audio")]
 pub struct ReceivedAudioQueue {
     decoder: OpusDecoder,
-    queue: VecDeque<SoundChunk>,
+    queue: VecDeque<QueuedChunk>,
     start_sequence: Option<u64>,
     start_time: Option<Instant>,
+    receive_epoch: u64,
     receive_sound: bool,
 }
 
@@ -373,16 +385,20 @@ impl ReceivedAudioQueue {
             queue: VecDeque::new(),
             start_sequence: None,
             start_time: None,
+            receive_epoch: 0,
             receive_sound: true,
         })
     }
 
     /// Enable or disable buffering of received audio.
+    ///
+    /// Disabling drops buffered chunks and resets decoder and timing state. A transition from
+    /// disabled to enabled performs the same reset before fresh packets are accepted.
     pub fn set_receive_sound(&mut self, value: bool) {
-        self.receive_sound = value;
-        if !value {
-            self.queue.clear();
+        if !value || self.receive_sound != value {
+            self.clear();
         }
+        self.receive_sound = value;
     }
 
     /// Return the number of buffered chunks waiting to be played.
@@ -395,21 +411,25 @@ impl ReceivedAudioQueue {
         self.queue.is_empty()
     }
 
-    /// Drop all buffered audio.
+    /// Drop all buffered audio and reset decoding and timing for a fresh stream.
     pub fn clear(&mut self) {
         self.queue.clear();
+        self.advance_stream_epoch();
+        if let Err(error) = self.reset_decoder() {
+            tracing::warn!(%error, "failed to reset opus decoder state after clearing audio");
+        }
     }
 
     /// Access the next chunk scheduled for playout without removing it.
     pub fn front(&self) -> Option<&SoundChunk> {
-        self.queue.front()
+        self.queue.front().map(|queued| &queued.chunk)
     }
 
     /// Pop the next chunk scheduled for playout if its target time has arrived.
     pub fn pop_ready(&mut self, now: Instant) -> Option<SoundChunk> {
-        if let Some(chunk) = self.queue.front() {
-            if chunk.target_playback_time <= now {
-                return self.queue.pop_front();
+        if let Some(queued) = self.queue.front() {
+            if queued.chunk.target_playback_time <= now {
+                return self.queue.pop_front().map(|queued| queued.chunk);
             }
         }
         None
@@ -417,19 +437,45 @@ impl ReceivedAudioQueue {
 
     /// Pop the next buffered chunk regardless of its target time.
     pub fn pop_front(&mut self) -> Option<SoundChunk> {
-        self.queue.pop_front()
+        self.queue.pop_front().map(|queued| queued.chunk)
     }
 
     /// Decode an inbound voice packet and enqueue it for ordered playout.
     ///
-    /// Returns the decoded chunk for immediate inspection.
+    /// Returns the decoded chunk for immediate inspection. A terminator is decoded as normal
+    /// audio, marks the returned chunk, ends its internal ordering epoch, and resets the decoder
+    /// and timing anchors before the next packet.
+    ///
+    /// If the post-terminator decoder reset fails, no queue, epoch, or timing-boundary mutation is
+    /// committed. The terminal packet has already been decoded, however, and that decoder state
+    /// consumption cannot be rolled back.
     pub fn add(&mut self, packet: &VoicePacket) -> Result<Option<SoundChunk>, AudioDecodeError> {
         if !self.receive_sound {
             return Ok(None);
         }
 
+        let epoch = self.receive_epoch;
+        let prior_start_sequence = self.start_sequence;
+        let prior_start_time = self.start_time;
         let chunk = self.decode_packet(packet)?;
-        self.enqueue(chunk.clone());
+
+        if chunk.is_terminator {
+            if let Err(error) = self.reset_decoder() {
+                // Decoding may have selected a new arrival anchor; the failed boundary must not.
+                self.start_sequence = prior_start_sequence;
+                self.start_time = prior_start_time;
+                return Err(error);
+            }
+            self.queue.retain(|queued| {
+                queued.epoch != epoch || queued.chunk.frame_number < chunk.frame_number
+            });
+        }
+        self.enqueue(epoch, chunk.clone());
+
+        if chunk.is_terminator {
+            self.advance_stream_epoch();
+        }
+
         Ok(Some(chunk))
     }
 
@@ -456,6 +502,7 @@ impl ReceivedAudioQueue {
             arrival_time: arrival,
             target_playback_time,
             duration,
+            is_terminator: packet.is_terminator,
         })
     }
 
@@ -474,15 +521,28 @@ impl ReceivedAudioQueue {
         }
     }
 
-    fn enqueue(&mut self, chunk: SoundChunk) {
-        let position = self
-            .queue
-            .iter()
-            .position(|existing| existing.frame_number > chunk.frame_number);
+    fn enqueue(&mut self, epoch: u64, chunk: SoundChunk) {
+        let position = self.queue.iter().position(|existing| {
+            existing.epoch > epoch
+                || (existing.epoch == epoch && existing.chunk.frame_number > chunk.frame_number)
+        });
+        let queued = QueuedChunk { epoch, chunk };
         match position {
-            Some(index) => self.queue.insert(index, chunk),
-            None => self.queue.push_back(chunk),
+            Some(index) => self.queue.insert(index, queued),
+            None => self.queue.push_back(queued),
         }
+    }
+
+    fn reset_decoder(&mut self) -> Result<(), AudioDecodeError> {
+        self.decoder.reset_state()?;
+        Ok(())
+    }
+
+    fn advance_stream_epoch(&mut self) {
+        // Saturation would require one terminal boundary per u64 value in one queue lifetime.
+        self.receive_epoch = self.receive_epoch.saturating_add(1);
+        self.start_sequence = None;
+        self.start_time = None;
     }
 }
 
@@ -539,14 +599,27 @@ impl AudioPlaybackManager {
     }
 
     /// Toggle whether audio should be buffered for a specific session.
+    ///
+    /// Disabling and a disabled-to-enabled transition drop buffered chunks and reset decoder and
+    /// timing state before any fresh audio is accepted.
     pub async fn set_receive_sound(&self, session: u32, enabled: bool) {
         let mut guard = self.queues.lock().await;
-        if let Some(queue) = guard.get_mut(&session) {
-            queue.set_receive_sound(enabled);
-        } else if enabled {
-            if let Ok(queue) = ReceivedAudioQueue::new() {
-                guard.insert(session, queue);
-            }
+        match guard.entry(session) {
+            Entry::Occupied(mut entry) => entry.get_mut().set_receive_sound(enabled),
+            Entry::Vacant(entry) => match ReceivedAudioQueue::new() {
+                Ok(mut queue) => {
+                    queue.set_receive_sound(enabled);
+                    entry.insert(queue);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        session,
+                        enabled,
+                        "failed to create audio receive queue while toggling reception"
+                    );
+                }
+            },
         }
     }
 }
@@ -569,10 +642,13 @@ mod tests {
 
     #[test]
     fn roundtrip_voice_packet() {
-        let packet = sample_packet();
+        let mut packet = sample_packet();
+        packet.is_terminator = true;
         let proto = packet.clone().into_proto();
+        assert!(proto.is_terminator);
         let decoded = VoicePacket::from_proto(&proto).expect("header");
         assert_eq!(packet, decoded);
+        assert!(decoded.is_terminator);
     }
 
     #[test]
@@ -604,14 +680,20 @@ mod tests {
 mod audio_feature_tests {
     use super::*;
 
-    fn encode_three_packets() -> [VoicePacket; 3] {
+    fn encode_packets(count: usize, sample: i16) -> Vec<VoicePacket> {
         let mut encoder = AudioEncoder::new(0).expect("encoder");
-        let frame = vec![0i16; encoder.frame_size()];
-        [
-            encoder.encode_frame(&frame).expect("encode first"),
-            encoder.encode_frame(&frame).expect("encode second"),
-            encoder.encode_frame(&frame).expect("encode third"),
-        ]
+        let frame = vec![sample; encoder.frame_size()];
+        (0..count)
+            .map(|_| encoder.encode_frame(&frame).expect("encode"))
+            .collect()
+    }
+
+    fn encode_three_packets() -> [VoicePacket; 3] {
+        encode_packets(3, 0).try_into().expect("three packets")
+    }
+
+    fn encode_fresh_packet(sample: i16) -> VoicePacket {
+        encode_packets(1, sample).pop().expect("fresh packet")
     }
 
     fn drain_frame_numbers(queue: &mut ReceivedAudioQueue) -> Vec<u64> {
@@ -683,5 +765,168 @@ mod audio_feature_tests {
             drain_frame_numbers(&mut queue),
             vec![first.frame_number, third.frame_number]
         );
+    }
+
+    #[test]
+    fn received_queue_emits_normal_and_terminal_chunks_marked_in_order() {
+        let [first, mut terminal, _future] = encode_three_packets();
+        terminal.is_terminator = true;
+        let mut queue = ReceivedAudioQueue::new().expect("queue");
+
+        queue.add(&first).expect("first");
+        let decoded_terminal = queue.add(&terminal).expect("terminal").expect("chunk");
+
+        assert!(decoded_terminal.is_terminator);
+        let chunks: Vec<_> = std::iter::from_fn(|| queue.pop_front()).collect();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].frame_number, first.frame_number);
+        assert!(!chunks[0].is_terminator);
+        assert_eq!(chunks[1].frame_number, terminal.frame_number);
+        assert!(chunks[1].is_terminator);
+    }
+
+    #[test]
+    fn received_queue_terminal_prunes_equal_and_higher_buffered_frames() {
+        let packets = encode_packets(4, 0);
+        let mut terminal = packets[1].clone();
+        terminal.is_terminator = true;
+        let mut equal = terminal.clone();
+        equal.is_terminator = false;
+        equal.header = AudioHeader::Target(1);
+        let mut queue = ReceivedAudioQueue::new().expect("queue");
+
+        for packet in [&packets[0], &equal, &packets[2], &packets[3], &terminal] {
+            queue.add(packet).expect("packet");
+        }
+
+        let chunks: Vec<_> = std::iter::from_fn(|| queue.pop_front()).collect();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].frame_number, packets[0].frame_number);
+        assert_eq!(chunks[1].frame_number, terminal.frame_number);
+        assert!(chunks[1].is_terminator);
+    }
+
+    #[test]
+    fn received_queue_orders_fresh_frame_zero_after_buffered_terminal() {
+        let [first, mut terminal, _future] = encode_three_packets();
+        terminal.is_terminator = true;
+        let fresh = encode_fresh_packet(700);
+        let mut queue = ReceivedAudioQueue::new().expect("queue");
+
+        queue.add(&first).expect("first");
+        queue.add(&terminal).expect("terminal");
+        let fresh_chunk = queue.add(&fresh).expect("fresh").expect("chunk");
+
+        assert_eq!(fresh_chunk.frame_number, 0);
+        assert!(fresh_chunk.target_playback_time >= fresh_chunk.arrival_time);
+        let chunks: Vec<_> = std::iter::from_fn(|| queue.pop_front()).collect();
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].frame_number, first.frame_number);
+        assert!(chunks[1].is_terminator);
+        assert_eq!(chunks[2].frame_number, fresh.frame_number);
+        assert!(!chunks[2].is_terminator);
+    }
+
+    #[test]
+    fn received_queue_starts_fresh_after_terminal_is_drained() {
+        let [first, mut terminal, _third] = encode_three_packets();
+        terminal.is_terminator = true;
+        let mut fresh = encode_fresh_packet(700);
+        fresh.frame_number = 100;
+        let mut queue = ReceivedAudioQueue::new().expect("queue");
+
+        queue.add(&first).expect("first");
+        queue.add(&terminal).expect("terminal");
+        assert!(!queue.pop_front().expect("first chunk").is_terminator);
+        assert!(queue.pop_front().expect("terminal chunk").is_terminator);
+
+        let fresh_chunk = queue.add(&fresh).expect("fresh").expect("chunk");
+        assert_eq!(fresh_chunk.frame_number, fresh.frame_number);
+        assert_eq!(fresh_chunk.target_playback_time, fresh_chunk.arrival_time);
+        assert_eq!(fresh_chunk.pcm.len(), FRAME_SIZE_MONO);
+        assert_eq!(
+            queue.pop_front().expect("fresh queued").frame_number,
+            fresh.frame_number
+        );
+    }
+
+    #[test]
+    fn received_queue_clear_resets_timing_and_decoder() {
+        let [first, _second, third] = encode_three_packets();
+        let mut fresh = encode_fresh_packet(700);
+        fresh.frame_number = 100;
+        let mut queue = ReceivedAudioQueue::new().expect("queue");
+
+        let before_clear = queue.add(&first).expect("first").expect("chunk");
+        let future = queue.add(&third).expect("third").expect("chunk");
+        assert!(future.target_playback_time > before_clear.arrival_time);
+        queue.clear();
+        assert!(queue.is_empty());
+
+        let fresh_chunk = queue.add(&fresh).expect("fresh").expect("chunk");
+        assert_eq!(fresh_chunk.target_playback_time, fresh_chunk.arrival_time);
+        assert_eq!(fresh_chunk.pcm.len(), FRAME_SIZE_MONO);
+        assert_ne!(fresh_chunk.pcm, before_clear.pcm);
+    }
+
+    #[test]
+    fn received_queue_disable_and_reenable_resets_and_drops_packets() {
+        let [first, _second, third] = encode_three_packets();
+        let mut fresh = encode_fresh_packet(700);
+        fresh.frame_number = 100;
+        let mut queue = ReceivedAudioQueue::new().expect("queue");
+
+        let before_disable = queue.add(&first).expect("first").expect("chunk");
+        queue.add(&third).expect("third");
+        queue.set_receive_sound(false);
+        assert!(queue.is_empty());
+        assert!(queue.add(&fresh).expect("disabled add").is_none());
+
+        queue.set_receive_sound(true);
+        let fresh_chunk = queue.add(&fresh).expect("fresh").expect("chunk");
+        assert_eq!(fresh_chunk.target_playback_time, fresh_chunk.arrival_time);
+        assert_eq!(fresh_chunk.pcm.len(), FRAME_SIZE_MONO);
+        assert_ne!(fresh_chunk.pcm, before_disable.pcm);
+    }
+
+    #[test]
+    fn received_queue_pop_ready_does_not_emit_future_terminal_early() {
+        let [_first, mut terminal, _future] = encode_three_packets();
+        terminal.is_terminator = true;
+        let mut queue = ReceivedAudioQueue::new().expect("queue");
+
+        let terminal_chunk = queue.add(&terminal).expect("terminal").expect("chunk");
+        let before_target = terminal_chunk
+            .target_playback_time
+            .checked_sub(Duration::from_nanos(1))
+            .expect("target after instant origin");
+        assert!(queue.pop_ready(before_target).is_none());
+        assert!(
+            queue
+                .pop_ready(terminal_chunk.target_playback_time)
+                .expect("terminal ready")
+                .is_terminator
+        );
+    }
+
+    #[tokio::test]
+    async fn playback_manager_disable_before_first_ingest_drops_audio() {
+        let manager = AudioPlaybackManager::new();
+        let mut packet = encode_fresh_packet(0);
+        packet.sender_session = Some(42);
+
+        manager.set_receive_sound(42, false).await;
+        manager
+            .ingest(&packet)
+            .await
+            .expect("ingest while disabled");
+        assert!(manager.drain_all().await.is_empty());
+
+        manager.set_receive_sound(42, true).await;
+        manager.ingest(&packet).await.expect("ingest after enable");
+        let chunks = manager.drain_all().await;
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].0, 42);
+        assert_eq!(chunks[0].1.frame_number, packet.frame_number);
     }
 }
