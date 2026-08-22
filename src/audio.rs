@@ -271,8 +271,10 @@ impl AudioEncoder {
     }
 
     fn next_frame_number(&mut self) -> u64 {
-        let now = Instant::now();
+        self.next_frame_number_at(Instant::now())
+    }
 
+    fn next_frame_number_at(&mut self, now: Instant) -> u64 {
         match self.sequence_last {
             None => {
                 self.sequence = 0;
@@ -289,20 +291,21 @@ impl AudioEncoder {
                     let elapsed = now.duration_since(start);
                     let ticks = (elapsed.as_millis() / SEQUENCE_TICK_MS as u128) as u64;
                     self.sequence = ticks;
-                    let theoretical =
-                        start + Duration::from_millis(self.sequence * SEQUENCE_TICK_MS);
-                    self.sequence_last = Some(theoretical);
+                    self.sequence_last = Some(Self::sequence_time(start, self.sequence, now));
                 } else {
                     self.sequence = self.sequence.saturating_add(FRAME_TICKS);
                     let start = self.sequence_start.unwrap_or(now);
-                    let theoretical =
-                        start + Duration::from_millis(self.sequence * SEQUENCE_TICK_MS);
-                    self.sequence_last = Some(theoretical);
+                    self.sequence_last = Some(Self::sequence_time(start, self.sequence, now));
                 }
             }
         }
 
         self.sequence
+    }
+
+    fn sequence_time(start: Instant, sequence: u64, fallback: Instant) -> Instant {
+        let offset = Duration::from_millis(sequence.saturating_mul(SEQUENCE_TICK_MS));
+        start.checked_add(offset).unwrap_or(fallback)
     }
 }
 
@@ -372,6 +375,8 @@ pub struct ReceivedAudioQueue {
     start_sequence: Option<u64>,
     start_time: Option<Instant>,
     receive_epoch: u64,
+    last_emitted: Option<(u64, u64)>,
+    last_accepted_arrival: Option<Instant>,
     receive_sound: bool,
 }
 
@@ -386,6 +391,8 @@ impl ReceivedAudioQueue {
             start_sequence: None,
             start_time: None,
             receive_epoch: 0,
+            last_emitted: None,
+            last_accepted_arrival: None,
             receive_sound: true,
         })
     }
@@ -427,37 +434,71 @@ impl ReceivedAudioQueue {
 
     /// Pop the next chunk scheduled for playout if its target time has arrived.
     pub fn pop_ready(&mut self, now: Instant) -> Option<SoundChunk> {
-        if let Some(queued) = self.queue.front() {
-            if queued.chunk.target_playback_time <= now {
-                return self.queue.pop_front().map(|queued| queued.chunk);
-            }
-        }
-        None
+        let ready = self
+            .queue
+            .front()
+            .is_some_and(|queued| queued.chunk.target_playback_time <= now);
+        ready.then(|| self.pop_next()).flatten()
     }
 
     /// Pop the next buffered chunk regardless of its target time.
     pub fn pop_front(&mut self) -> Option<SoundChunk> {
-        self.queue.pop_front().map(|queued| queued.chunk)
+        self.pop_next()
+    }
+
+    fn pop_next(&mut self) -> Option<SoundChunk> {
+        self.queue.pop_front().map(|queued| {
+            self.last_emitted = Some((queued.epoch, queued.chunk.frame_number));
+            queued.chunk
+        })
     }
 
     /// Decode an inbound voice packet and enqueue it for ordered playout.
     ///
-    /// Returns the decoded chunk for immediate inspection. A terminator is decoded as normal
-    /// audio, marks the returned chunk, ends its internal ordering epoch, and resets the decoder
-    /// and timing anchors before the next packet.
+    /// A frame at or below the current epoch's emitted watermark is dropped before decoding.
+    /// Buffered lower frames are still reordered until any higher frame is emitted. Frame numbers
+    /// do not wrap: `u64::MAX` followed by `0` is late without an explicit boundary.
     ///
-    /// If the post-terminator decoder reset fails, no queue, epoch, or timing-boundary mutation is
+    /// A terminator is decoded as normal audio, marks the returned chunk, ends its internal
+    /// ordering epoch, and resets the decoder and timing anchors before the next packet. If the
+    /// post-terminator decoder reset fails, no queue, epoch, or timing-boundary mutation is
     /// committed. The terminal packet has already been decoded, however, and that decoder state
     /// consumption cannot be rolled back.
     pub fn add(&mut self, packet: &VoicePacket) -> Result<Option<SoundChunk>, AudioDecodeError> {
+        self.add_at(packet, Instant::now())
+    }
+
+    // This private seam keeps receive-inactivity behavior deterministic in tests. Frame numbers
+    // are raw, non-wrapping `u64` values within an epoch: after playout, a packet at or below the
+    // emitted watermark is dropped before decoding. Buffered lower frames may still be reordered.
+    // A nonterminal packet received at least SEQUENCE_RESET_INTERVAL after the last accepted
+    // packet starts a fresh epoch. The decoder reset commits that inactivity boundary before the
+    // packet is decoded; if its decode then fails, the old buffered stream remains discarded.
+    // Delayed old packets after this boundary are wire-ambiguous because packets carry no epoch.
+    fn add_at(
+        &mut self,
+        packet: &VoicePacket,
+        arrival: Instant,
+    ) -> Result<Option<SoundChunk>, AudioDecodeError> {
         if !self.receive_sound {
+            return Ok(None);
+        }
+
+        if !packet.is_terminator && self.receive_inactive(arrival) {
+            // Inactivity is authoritative; do not mix a fresh stream with stale buffered audio.
+            self.reset_decoder()?;
+            self.queue.clear();
+            self.advance_stream_epoch();
+        }
+
+        if self.already_emitted(packet.frame_number) {
             return Ok(None);
         }
 
         let epoch = self.receive_epoch;
         let prior_start_sequence = self.start_sequence;
         let prior_start_time = self.start_time;
-        let chunk = self.decode_packet(packet)?;
+        let chunk = self.decode_packet_at(packet, arrival)?;
 
         if chunk.is_terminator {
             if let Err(error) = self.reset_decoder() {
@@ -474,14 +515,18 @@ impl ReceivedAudioQueue {
 
         if chunk.is_terminator {
             self.advance_stream_epoch();
+        } else {
+            self.last_accepted_arrival = Some(arrival);
         }
 
         Ok(Some(chunk))
     }
 
-    fn decode_packet(&mut self, packet: &VoicePacket) -> Result<SoundChunk, AudioDecodeError> {
-        let arrival = Instant::now();
-
+    fn decode_packet_at(
+        &mut self,
+        packet: &VoicePacket,
+        arrival: Instant,
+    ) -> Result<SoundChunk, AudioDecodeError> {
         let mut buffer = vec![0i16; MAX_DECODE_SAMPLES];
         let samples = self.decoder.decode(&packet.opus_data, &mut buffer, false)?;
         buffer.truncate(samples);
@@ -511,7 +556,7 @@ impl ReceivedAudioQueue {
             (Some(start_seq), Some(start_time)) if frame_number > start_seq => {
                 let ticks = frame_number.saturating_sub(start_seq);
                 let offset = Duration::from_millis(ticks.saturating_mul(SEQUENCE_TICK_MS));
-                start_time + offset
+                start_time.checked_add(offset).unwrap_or(arrival)
             }
             _ => {
                 self.start_sequence = Some(frame_number);
@@ -519,6 +564,19 @@ impl ReceivedAudioQueue {
                 arrival
             }
         }
+    }
+
+    fn receive_inactive(&self, arrival: Instant) -> bool {
+        self.last_accepted_arrival
+            .and_then(|last| arrival.checked_duration_since(last))
+            .is_some_and(|elapsed| elapsed >= SEQUENCE_RESET_INTERVAL)
+    }
+
+    fn already_emitted(&self, frame_number: u64) -> bool {
+        matches!(
+            self.last_emitted,
+            Some((epoch, emitted)) if epoch == self.receive_epoch && frame_number <= emitted
+        )
     }
 
     fn enqueue(&mut self, epoch: u64, chunk: SoundChunk) {
@@ -539,10 +597,12 @@ impl ReceivedAudioQueue {
     }
 
     fn advance_stream_epoch(&mut self) {
-        // Saturation would require one terminal boundary per u64 value in one queue lifetime.
+        // Saturation would require one boundary per u64 value in one queue lifetime.
         self.receive_epoch = self.receive_epoch.saturating_add(1);
         self.start_sequence = None;
         self.start_time = None;
+        self.last_emitted = None;
+        self.last_accepted_arrival = None;
     }
 }
 
@@ -708,6 +768,175 @@ mod audio_feature_tests {
         assert_eq!(packet.frame_number, 0);
         assert_eq!(packet.header, AudioHeader::Target(0));
         assert!(!packet.opus_data.is_empty());
+    }
+
+    #[test]
+    fn encoder_frame_numbers_saturate_at_u64_max() {
+        let mut encoder = AudioEncoder::new(0).expect("encoder");
+        let start = Instant::now();
+        encoder.sequence = u64::MAX - FRAME_TICKS;
+        encoder.sequence_start = Some(start);
+        encoder.sequence_last = Some(start);
+
+        assert_eq!(encoder.next_frame_number_at(start), u64::MAX);
+        assert_eq!(
+            encoder.next_frame_number_at(start + Duration::from_millis(AUDIO_FRAME_MS as u64)),
+            u64::MAX
+        );
+        assert_eq!(
+            encoder.next_frame_number_at(start + Duration::from_millis(2 * AUDIO_FRAME_MS as u64)),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn received_queue_drops_late_and_duplicate_frames_after_emission() {
+        let [lower, higher, _third] = encode_three_packets();
+        let mut queue = ReceivedAudioQueue::new().expect("queue");
+        let arrival = Instant::now();
+
+        queue.add_at(&higher, arrival).expect("higher");
+        assert_eq!(
+            queue.pop_front().expect("higher queued").frame_number,
+            higher.frame_number
+        );
+        assert_eq!(queue.last_emitted, Some((0, higher.frame_number)));
+        assert_eq!(queue.last_accepted_arrival, Some(arrival));
+
+        assert!(queue.add_at(&lower, arrival).expect("late").is_none());
+        assert!(queue.add_at(&higher, arrival).expect("duplicate").is_none());
+        assert!(queue.is_empty());
+        assert_eq!(queue.last_accepted_arrival, Some(arrival));
+    }
+
+    #[test]
+    fn received_queue_pop_ready_updates_emitted_watermark() {
+        let packet = encode_fresh_packet(0);
+        let mut queue = ReceivedAudioQueue::new().expect("queue");
+        let arrival = Instant::now();
+        let chunk = queue
+            .add_at(&packet, arrival)
+            .expect("packet")
+            .expect("chunk");
+
+        assert_eq!(
+            queue
+                .pop_ready(chunk.target_playback_time)
+                .expect("ready chunk")
+                .frame_number,
+            packet.frame_number
+        );
+        assert!(queue.add_at(&packet, arrival).expect("duplicate").is_none());
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn received_queue_terminator_resets_emitted_watermark() {
+        let [first, mut terminal, _third] = encode_three_packets();
+        terminal.is_terminator = true;
+        let fresh = encode_fresh_packet(700);
+        let mut queue = ReceivedAudioQueue::new().expect("queue");
+        let arrival = Instant::now();
+
+        queue.add_at(&first, arrival).expect("first");
+        queue.pop_front().expect("first queued");
+        queue.add_at(&terminal, arrival).expect("terminal");
+        assert_eq!(queue.last_emitted, None);
+        assert_eq!(queue.last_accepted_arrival, None);
+
+        assert_eq!(
+            queue
+                .add_at(&fresh, arrival)
+                .expect("fresh")
+                .expect("fresh chunk")
+                .frame_number,
+            0
+        );
+    }
+
+    #[test]
+    fn received_queue_inactivity_starts_fresh_epoch_and_discards_stale_chunks() {
+        let [first, _second, stale] = encode_three_packets();
+        let fresh = encode_fresh_packet(700);
+        let mut queue = ReceivedAudioQueue::new().expect("queue");
+        let arrival = Instant::now();
+        let fresh_arrival = arrival + SEQUENCE_RESET_INTERVAL;
+
+        queue.add_at(&first, arrival).expect("first");
+        queue.add_at(&stale, arrival).expect("stale");
+        let fresh_chunk = queue
+            .add_at(&fresh, fresh_arrival)
+            .expect("fresh")
+            .expect("fresh chunk");
+
+        assert_eq!(fresh_chunk.target_playback_time, fresh_arrival);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.pop_front().expect("fresh queued").frame_number, 0);
+    }
+
+    #[test]
+    fn received_queue_below_inactivity_threshold_keeps_late_frame_dropped() {
+        let [lower, higher, _third] = encode_three_packets();
+        let mut queue = ReceivedAudioQueue::new().expect("queue");
+        let arrival = Instant::now();
+        let before_reset = arrival + SEQUENCE_RESET_INTERVAL - Duration::from_nanos(1);
+
+        queue.add_at(&higher, arrival).expect("higher");
+        queue.pop_front().expect("higher queued");
+        assert!(queue.add_at(&lower, before_reset).expect("late").is_none());
+        assert_eq!(queue.receive_epoch, 0);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn received_queue_clear_and_receive_toggle_reset_emitted_watermark() {
+        let [_lower, higher, _third] = encode_three_packets();
+        let fresh = encode_fresh_packet(700);
+        let mut queue = ReceivedAudioQueue::new().expect("queue");
+        let arrival = Instant::now();
+
+        queue.add_at(&higher, arrival).expect("higher");
+        queue.pop_front().expect("higher queued");
+        queue.clear();
+        assert_eq!(queue.last_emitted, None);
+        assert_eq!(queue.last_accepted_arrival, None);
+        assert!(queue
+            .add_at(&fresh, arrival)
+            .expect("fresh after clear")
+            .is_some());
+
+        queue.clear();
+        queue.add_at(&higher, arrival).expect("higher again");
+        queue.pop_front().expect("higher queued");
+        queue.set_receive_sound(false);
+        queue.set_receive_sound(true);
+        assert_eq!(queue.last_emitted, None);
+        assert_eq!(queue.last_accepted_arrival, None);
+        assert!(queue
+            .add_at(&fresh, arrival)
+            .expect("fresh after toggle")
+            .is_some());
+    }
+
+    #[test]
+    fn received_queue_treats_u64_max_as_non_wrapping() {
+        let [mut near_max, _middle, mut max] = encode_three_packets();
+        near_max.frame_number = u64::MAX - 2;
+        max.frame_number = u64::MAX;
+        let mut zero = encode_fresh_packet(700);
+        zero.frame_number = 0;
+        let mut queue = ReceivedAudioQueue::new().expect("queue");
+        let arrival = Instant::now();
+
+        queue.add_at(&near_max, arrival).expect("near max");
+        queue
+            .add_at(&max, arrival + Duration::from_millis(AUDIO_FRAME_MS as u64))
+            .expect("max");
+        assert_eq!(
+            drain_frame_numbers(&mut queue),
+            vec![u64::MAX - 2, u64::MAX]
+        );
+        assert!(queue.add_at(&zero, arrival).expect("zero late").is_none());
     }
 
     #[test]
