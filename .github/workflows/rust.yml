@@ -2,37 +2,42 @@ name: Rust
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-
-    runs-on: ubuntu-latest
-
-    steps:
-    - uses: actions/checkout@v3
-    - name: Build
-      run: cargo build --verbose
-    - name: Run tests
-      run: cargo test --verbose
-  
-  fmt:
-    name: Rustfmt
+  cargo:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: swatinem/rust-cache@v2
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install --yes libopus-dev pkg-config cmake
       - name: Check formatting
-        run: cargo fmt -- --check
-
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v3
-      - name: Run Clippy
-        run: cargo clippy -- -D warnings
+        run: cargo fmt --all -- --check
+      - name: Test default features
+        run: cargo test --locked
+      - name: Test all features and targets
+        run: cargo test --locked --all-features --all-targets
+      - name: Lint all features and targets
+        run: cargo clippy --locked --all-features --all-targets -- -D warnings
+      - name: Check without default features
+        run: cargo check --locked --no-default-features --lib --examples
+      - name: List package contents
+        run: cargo package --locked --list
+      - name: Verify package
+        run: cargo package --locked

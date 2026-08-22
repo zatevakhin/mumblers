@@ -1749,6 +1749,208 @@ mod tests {
         assert!(state.ping_average_ms >= 0.0);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    struct TestTlsMaterial {
+        root: CertificateDer<'static>,
+        server_chain: Vec<CertificateDer<'static>>,
+        server_key: rustls::pki_types::PrivateKeyDer<'static>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ca_signed_localhost_server() -> TestTlsMaterial {
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new());
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let ca = rcgen::Certificate::from_params(ca_params).expect("generate test CA");
+        let root = CertificateDer::from(ca.serialize_der().expect("serialize test CA"));
+
+        let mut leaf_params = rcgen::CertificateParams::new(vec!["localhost".into()]);
+        leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf = rcgen::Certificate::from_params(leaf_params).expect("generate test leaf");
+        let leaf_der = CertificateDer::from(
+            leaf.serialize_der_with_signer(&ca)
+                .expect("sign test leaf with CA"),
+        );
+        let server_key =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(leaf.serialize_private_key_der().into());
+
+        TestTlsMaterial {
+            root,
+            server_chain: vec![leaf_der],
+            server_key,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn self_signed_localhost_server() -> (
+        Vec<CertificateDer<'static>>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ) {
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])
+            .expect("generate self-signed test certificate");
+        let certificate_der = CertificateDer::from(
+            certificate
+                .serialize_der()
+                .expect("serialize self-signed test certificate"),
+        );
+        let key =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(certificate.serialize_private_key_der().into());
+
+        (vec![certificate_der], key)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn start_test_tls_server(
+        server_chain: Vec<CertificateDer<'static>>,
+        server_key: rustls::pki_types::PrivateKeyDer<'static>,
+    ) -> (SocketAddr, JoinHandle<Result<(), io::Error>>) {
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(server_chain, server_key)
+            .expect("build test TLS server");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test TLS server");
+        let address = listener.local_addr().expect("test TLS server address");
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            tokio_rustls::TlsAcceptor::from(Arc::new(server))
+                .accept(stream)
+                .await
+                .map(|_| ())
+        });
+
+        (address, task)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn root_store_accepts_a_test_ca() {
+        let material = ca_signed_localhost_server();
+        let roots = root_store_from_certificates(vec![material.root]).expect("usable test CA");
+
+        assert!(!roots.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn empty_native_root_store_is_rejected() {
+        let error = root_store_from_certificates(Vec::new()).expect_err("empty roots rejected");
+        assert!(matches!(error, MumbleError::InvalidConfig(_)));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn secure_tls_connector_loads_roots_or_returns_an_explicit_error() {
+        match create_tls_connector(false) {
+            Ok(_) => {}
+            Err(MumbleError::InvalidConfig(message)) => {
+                assert!(message.contains("TLS root certificates"));
+            }
+            Err(error) => panic!("unexpected secure TLS setup error: {error}"),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn secure_tls_accepts_ca_signed_localhost_certificate() {
+        let material = ca_signed_localhost_server();
+        let roots = root_store_from_certificates(vec![material.root]).expect("usable test CA");
+        let connector = create_verified_tls_connector(roots);
+        let (address, server_task) =
+            start_test_tls_server(material.server_chain, material.server_key).await;
+        let server_name = ServerName::try_from("localhost".to_string()).expect("valid test name");
+
+        connector
+            .connect(
+                server_name,
+                TcpStream::connect(address).await.expect("connect TCP"),
+            )
+            .await
+            .expect("accept CA-signed localhost certificate");
+        server_task
+            .await
+            .expect("test TLS server task")
+            .expect("server accepts verified client");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn secure_tls_rejects_untrusted_self_signed_certificate() {
+        let trusted_material = ca_signed_localhost_server();
+        let roots = root_store_from_certificates(vec![trusted_material.root])
+            .expect("usable unrelated test CA");
+        let connector = create_verified_tls_connector(roots);
+        let (server_chain, server_key) = self_signed_localhost_server();
+        let (address, server_task) = start_test_tls_server(server_chain, server_key).await;
+        let server_name = ServerName::try_from("localhost".to_string()).expect("valid test name");
+        let error = match connector
+            .connect(
+                server_name,
+                TcpStream::connect(address).await.expect("connect TCP"),
+            )
+            .await
+        {
+            Ok(_) => panic!("self-signed certificate unexpectedly accepted"),
+            Err(error) => error,
+        };
+
+        assert!(
+            matches!(
+                error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<rustls::Error>()),
+                Some(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::UnknownIssuer
+                        | rustls::CertificateError::BadSignature
+                ))
+            ),
+            "expected an untrusted-certificate error, got {error:?}"
+        );
+        let _ = server_task.await.expect("test TLS server task");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn secure_tls_rejects_hostname_mismatch_for_ca_signed_certificate() {
+        let material = ca_signed_localhost_server();
+        let roots = root_store_from_certificates(vec![material.root]).expect("usable test CA");
+        let connector = create_verified_tls_connector(roots);
+        let (address, server_task) =
+            start_test_tls_server(material.server_chain, material.server_key).await;
+        let server_name =
+            ServerName::try_from("not-localhost".to_string()).expect("valid test name");
+        let error = match connector
+            .connect(
+                server_name,
+                TcpStream::connect(address).await.expect("connect TCP"),
+            )
+            .await
+        {
+            Ok(_) => panic!("hostname mismatch unexpectedly accepted"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(
+            error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName
+            ))
+        ));
+        let _ = server_task.await.expect("test TLS server task");
+    }
+
+    #[test]
+    fn insecure_tls_connector_can_be_constructed_after_explicit_opt_in() {
+        create_tls_connector(true).expect("insecure TLS connector");
+    }
+
     #[test]
     fn authenticate_message_contains_credentials() {
         let config = ConnectionConfig::builder("example")
@@ -1827,22 +2029,70 @@ mod tests {
 }
 
 fn create_tls_connector(accept_invalid_certs: bool) -> Result<TlsConnector, MumbleError> {
-    let builder = rustls::ClientConfig::builder();
+    if !accept_invalid_certs {
+        return Ok(create_verified_tls_connector(load_root_certificates()?));
+    }
 
-    let builder = if accept_invalid_certs {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
-    } else {
-        let root_store = rustls::RootCertStore::empty();
-        builder.with_root_certificates(root_store)
-    };
-
-    let mut config = builder.with_no_client_auth();
-
+    let mut config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+        .with_no_client_auth();
     config.alpn_protocols.push(b"mumble".to_vec());
 
     Ok(TlsConnector::from(Arc::new(config)))
+}
+
+fn create_verified_tls_connector(root_certificates: rustls::RootCertStore) -> TlsConnector {
+    let mut config = rustls::ClientConfig::builder()
+        .with_root_certificates(root_certificates)
+        .with_no_client_auth();
+    config.alpn_protocols.push(b"mumble".to_vec());
+
+    TlsConnector::from(Arc::new(config))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_root_certificates() -> Result<rustls::RootCertStore, MumbleError> {
+    let certificates = rustls_native_certs::load_native_certs().map_err(|err| {
+        MumbleError::InvalidConfig(format!(
+            "failed to load native TLS root certificates: {err}"
+        ))
+    })?;
+    root_store_from_certificates(certificates)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn root_store_from_certificates(
+    certificates: Vec<CertificateDer<'static>>,
+) -> Result<rustls::RootCertStore, MumbleError> {
+    let mut roots = rustls::RootCertStore::empty();
+    let (usable, ignored) = roots.add_parsable_certificates(certificates);
+
+    if ignored > 0 {
+        tracing::warn!(ignored, "ignored malformed native TLS root certificates");
+    }
+    if usable == 0 {
+        return Err(MumbleError::InvalidConfig(
+            "no usable native TLS root certificates were loaded".into(),
+        ));
+    }
+
+    Ok(roots)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_root_certificates() -> Result<rustls::RootCertStore, MumbleError> {
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+
+    if roots.is_empty() {
+        return Err(MumbleError::InvalidConfig(
+            "no web PKI TLS root certificates are available".into(),
+        ));
+    }
+
+    Ok(roots)
 }
 
 #[derive(Debug, Default)]

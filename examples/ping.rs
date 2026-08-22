@@ -20,6 +20,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
     let mut config = ConnectionConfig::new(&args.host);
+    // Local self-signed servers require this explicit development-only opt-in.
     config.accept_invalid_certs = true;
     if let Ok(username) = std::env::var("MUMBLE_USERNAME") {
         config.username = username;

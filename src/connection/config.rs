@@ -37,7 +37,7 @@ pub struct ConnectionConfig {
     pub tls_server_name: Option<String>,
     /// Duration to wait for the initial TCP connection attempt.
     pub connect_timeout: Duration,
-    /// Allow invalid or self-signed TLS certificates (temporary development default).
+    /// Allow invalid or self-signed TLS certificates only for explicit development use.
     pub accept_invalid_certs: bool,
     /// Username presented to the server during authentication.
     pub username: String,
@@ -101,7 +101,7 @@ impl ConnectionConfig {
             port: port_override.unwrap_or(64738),
             tls_server_name: None,
             connect_timeout: Duration::from_secs(10),
-            accept_invalid_certs: true,
+            accept_invalid_certs: false,
             username: "mumble-rs".to_string(),
             password: None,
             tokens: Vec::new(),
@@ -152,7 +152,7 @@ impl ConnectionConfigBuilder {
         self
     }
 
-    /// Control whether invalid/self-signed certificates are accepted.
+    /// Explicitly allow invalid/self-signed certificates for development servers only.
     pub fn accept_invalid_certs(mut self, accept: bool) -> Self {
         self.config.accept_invalid_certs = accept;
         self
@@ -261,6 +261,20 @@ mod tests {
         let (h, p) = normalize_host_and_port("");
         assert_eq!(h, "");
         assert_eq!(p, None);
+    }
+
+    #[test]
+    fn connection_config_defaults_to_certificate_verification() {
+        assert!(!ConnectionConfig::new("mumble.example.com").accept_invalid_certs);
+    }
+
+    #[test]
+    fn connection_config_builder_can_explicitly_accept_invalid_certificates() {
+        let config = ConnectionConfig::builder("mumble.example.com")
+            .accept_invalid_certs(true)
+            .build();
+
+        assert!(config.accept_invalid_certs);
     }
 
     #[test]

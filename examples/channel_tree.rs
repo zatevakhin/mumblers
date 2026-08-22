@@ -27,6 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_target(false)
         .try_init();
 
+    // Local self-signed servers require this explicit development-only opt-in.
     let mut config = ConnectionConfig::builder(&args.host)
         .accept_invalid_certs(true)
         .enable_udp(false)
