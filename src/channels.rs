@@ -44,9 +44,12 @@ impl Channel {
         if let Some(parent) = message.parent {
             self.parent = Some(parent);
         }
-        if let Some(description) = &message.description {
-            self.description = Some(description.clone());
-        }
+        crate::state::merge_blob(
+            &mut self.description,
+            &mut self.description_hash,
+            &message.description,
+            &message.description_hash,
+        );
         if let Some(position) = message.position {
             self.position = Some(position);
         }
@@ -56,9 +59,7 @@ impl Channel {
         self.temporary = message.temporary.or(self.temporary);
         self.is_enter_restricted = message.is_enter_restricted.or(self.is_enter_restricted);
         self.can_enter = message.can_enter.or(self.can_enter);
-        if let Some(hash) = &message.description_hash {
-            self.description_hash = Some(hash.clone());
-        }
+
         if !message.links.is_empty() {
             self.links.clone_from(&message.links);
         }

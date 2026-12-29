@@ -126,7 +126,9 @@ fn init_config(path: &Path, force: bool) -> Result<(), Box<dyn std::error::Error
                 .into(),
         );
     }
-    generate_self_signed_cert(&cert_path, &key_path, force)?;
+    let cert = generate_simple_self_signed(vec!["localhost".to_string()])?;
+    let cert_pem = cert.serialize_pem()?;
+    let key_pem = cert.serialize_private_key_pem();
 
     let cfg = ServerConfig {
         default_channel: "Lobby".to_string(),
@@ -168,7 +170,15 @@ fn init_config(path: &Path, force: bool) -> Result<(), Box<dyn std::error::Error
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    write_private(path, toml.as_bytes(), force)?;
+    fs::create_dir_all(cert_path.parent().unwrap())?;
+    publish(
+        &[
+            (&cert_path, cert_pem.as_bytes()),
+            (&key_path, key_pem.as_bytes()),
+            (path, toml.as_bytes()),
+        ],
+        force,
+    )?;
     println!("Wrote config to {}", path.display());
     Ok(())
 }
@@ -206,43 +216,49 @@ fn build_tls_config(
     Ok(Arc::new(config))
 }
 
-fn generate_self_signed_cert(
-    cert_path: &Path,
-    key_path: &Path,
-    force: bool,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if let Some(parent) = cert_path.parent() {
-        fs::create_dir_all(parent)?;
+// Keep sibling backups until the complete set is installed. This handles
+// ordinary I/O failures, not process crashes or concurrent initialization.
+fn publish(files: &[(&Path, &[u8])], force: bool) -> io::Result<()> {
+    let mut created = Vec::new();
+    let mut backups = Vec::new();
+    let result = files.iter().try_for_each(|&(path, data)| {
+        if force && path.try_exists()? {
+            let backup = path.with_extension(format!("backup-{}", rand::random::<u64>()));
+            fs::hard_link(path, &backup)?;
+            backups.push((path, backup));
+            fs::remove_file(path)?;
+        }
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        created.push(path);
+        file.write_all(data)?;
+        file.sync_all()
+    });
+    if result.is_err() {
+        for path in created {
+            let _ = fs::remove_file(path);
+        }
+        for (path, backup) in backups {
+            if let Err(error) = fs::rename(&backup, path) {
+                eprintln!(
+                    "restore {} from {}: {error}",
+                    path.display(),
+                    backup.display()
+                );
+            }
+        }
+    } else {
+        for (_, backup) in backups {
+            fs::remove_file(backup)?;
+        }
     }
-    if let Some(parent) = key_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    let cert = generate_simple_self_signed(vec!["localhost".to_string()])?;
-    let cert_pem = cert.serialize_pem()?;
-    let key_pem = cert.serialize_private_key_pem();
-
-    write_private(cert_path, cert_pem.as_bytes(), force)?;
-    write_private(key_path, key_pem.as_bytes(), force)?;
-    Ok(())
-}
-
-fn write_private(path: &Path, contents: &[u8], force: bool) -> io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    if !force {
-        return options.open(path)?.write_all(contents);
-    }
-    // Replace the directory entry, never truncate an existing symlink target.
-    let temp = path.with_extension(format!("tmp-{}", rand::random::<u64>()));
-    let mut file = options.open(&temp)?;
-    file.write_all(contents)?;
-    fs::rename(temp, path)
+    result
 }
 
 fn init_tracing() {

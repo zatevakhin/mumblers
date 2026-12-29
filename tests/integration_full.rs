@@ -459,6 +459,21 @@ async fn inline_object_boundary() {
     let a = common::voice_peer(port, "A").await;
     let b = common::voice_peer(port, "B").await;
     let mut events = b.subscribe_events();
+    let literal = "Example data:image/png;base64,not-a-picture!";
+    a.send_channel_message(0, literal.into())
+        .await
+        .expect("literal text was treated as an image");
+    wait_for_event(
+        &mut events,
+        Duration::from_secs(2),
+        |e| matches!(e,MumbleEvent::TextMessage(m) if m.message==literal),
+    )
+    .await
+    .unwrap();
+    assert!(a
+        .send_channel_message(0, format!("data:image/png;base64,{}", "A".repeat(5000)))
+        .await
+        .is_err());
     for n in [131072, 131073] {
         let html = format!(
             "<img src=\"data:image/png;base64,{}\">",

@@ -1,5 +1,125 @@
 mod common;
 
+#[tokio::test]
+async fn plugin_delivery() {
+    use mumblers::{
+        messages::{MessageEnvelope, TcpMessageKind},
+        proto::mumble::PluginDataTransmission as Plugin,
+    };
+    let (port, _server) = start_server().await;
+    let (a, aid, mut sender) = connect_client(port, "sender", false).await;
+    let (b, bid, mut rx) = connect_client(port, "recipient", false).await;
+    let (_c, cid, mut other) = connect_client(port, "bystander", false).await;
+    let (mut d, did, _) = connect_client(port, "departed", false).await;
+    let wait = Duration::from_secs(2);
+    d.close().await.unwrap();
+    wait_for_event(
+        &mut sender,
+        wait,
+        |e| matches!(e,MumbleEvent::UserRemove(r) if r.session==did),
+    )
+    .await
+    .unwrap();
+    let packet = Plugin {
+        sender_session: Some(cid),
+        receiver_sessions: vec![bid, did, bid],
+        data: Some(vec![0, 255, 42]),
+        data_id: Some("example".into()),
+    };
+    let raw = |p: &Plugin| {
+        MumbleMessage::Unknown(
+            MessageEnvelope::try_from_message(TcpMessageKind::Unknown(26), p).unwrap(),
+        )
+    };
+    a.send_message(raw(&packet)).await.unwrap();
+    let plugin = |e: &MumbleEvent| matches!(e, MumbleEvent::PluginDataTransmission(_));
+    let Some(MumbleEvent::PluginDataTransmission(delivery)) =
+        wait_for_event(&mut rx, wait, plugin).await
+    else {
+        panic!("missing plugin delivery")
+    };
+    assert_eq!(delivery.sender_session, Some(aid));
+    assert_eq!(delivery.data_id, packet.data_id);
+    assert_eq!(delivery.data, packet.data);
+    assert!(delivery.receiver_sessions.is_empty());
+    for invalid in [
+        Plugin {
+            data_id: None,
+            ..packet.clone()
+        },
+        Plugin {
+            data: None,
+            ..packet.clone()
+        },
+        Plugin {
+            data: Some(vec![0; 1025]),
+            ..packet.clone()
+        },
+        Plugin {
+            data_id: Some("x".repeat(101)),
+            ..packet.clone()
+        },
+        Plugin {
+            receiver_sessions: vec![],
+            ..packet.clone()
+        },
+        Plugin {
+            receiver_sessions: vec![bid; 65],
+            ..packet.clone()
+        },
+    ] {
+        assert!(a
+            .send_message(MumbleMessage::PluginDataTransmission(invalid.clone()))
+            .await
+            .is_err());
+        a.send_message(raw(&invalid)).await.unwrap();
+    }
+    for n in 1..=4 {
+        a.send_message(MumbleMessage::PluginDataTransmission(Plugin {
+            sender_session: None,
+            data: Some(vec![n; 1024]),
+            data_id: Some("i".repeat(100)),
+            ..packet.clone()
+        }))
+        .await
+        .unwrap();
+    }
+    a.send_private_message(bid, "still here".into())
+        .await
+        .unwrap();
+    for n in 1..=3 {
+        let Some(MumbleEvent::PluginDataTransmission(delivery)) =
+            wait_for_event(&mut rx, wait, plugin).await
+        else {
+            panic!("rate window")
+        };
+        assert_eq!(delivery.data, Some(vec![n; 1024]));
+    }
+    let next = wait_for_event(&mut rx, wait, |e| {
+        plugin(e) || matches!(e, MumbleEvent::TextMessage(_))
+    })
+    .await;
+    assert!(
+        matches!(next,Some(MumbleEvent::TextMessage(m)) if m.actor==Some(aid)&&m.message=="still here")
+    );
+    b.send_message(MumbleMessage::PluginDataTransmission(Plugin {
+        receiver_sessions: vec![aid, cid, aid],
+        ..packet
+    }))
+    .await
+    .unwrap();
+    for events in [&mut sender, &mut other] {
+        assert!(
+            matches!(wait_for_event(events,wait,plugin).await,Some(MumbleEvent::PluginDataTransmission(p)) if p.sender_session==Some(bid) && p.receiver_sessions.is_empty())
+        );
+    }
+    for events in [&mut sender, &mut rx, &mut other] {
+        assert!(wait_for_event(events, Duration::from_millis(100), plugin)
+            .await
+            .is_none());
+    }
+}
+
 use common::{init_tracing, start_server, start_server_with_config, wait_for_event};
 use mumblers::audio::{AudioHeader, VoicePacket};
 use mumblers::messages::MumbleMessage;
@@ -48,6 +168,131 @@ async fn connect_client(
             .unwrap_or_else(|e| panic!("{name} udp ready: {e}"));
     }
     (conn, session, events)
+}
+
+#[tokio::test]
+async fn listener_subscription() {
+    let access_token = format!("{:x}", rand::random::<u128>());
+    use mumblers::server::{PermissionRule, LISTEN};
+    let (port, _server) = start_server_with_config(ServerConfig {
+        max_listeners_per_channel: Some(1),
+        max_listened_channels_per_user: Some(1),
+        groups: [("revoked".into(), vec![access_token.clone()])].into(),
+        permissions: vec![
+            PermissionRule {
+                channel: "Root".into(),
+                deny: LISTEN,
+                ..Default::default()
+            },
+            PermissionRule {
+                channel: "/Games".into(),
+                group: Some("revoked".into()),
+                deny: LISTEN,
+                ..Default::default()
+            },
+        ],
+        channels: ["Games", "Music"]
+            .map(|name| ChannelConfig {
+                name: name.into(),
+                parent: None,
+                description: None,
+                position: None,
+                max_users: None,
+                noenter: None,
+                silent: None,
+            })
+            .into(),
+        ..Default::default()
+    })
+    .await;
+    let (a, aid, _) = connect_client(port, "speaker", true).await;
+    let (b, bid, mut rx) = connect_client(port, "listener", true).await;
+    let wait = Duration::from_secs(2);
+    assert!(matches!(
+        a.submit_join(1).await.unwrap().wait(wait).await,
+        mumblers::JoinOutcome::Observed
+    ));
+    b.set_listener(1, Some(0.5)).await.unwrap();
+    wait_for_event(&mut rx,wait,|e|matches!(e,MumbleEvent::UserState(u) if u.session==Some(bid)&&u.listening_channel_add==[1])).await.unwrap();
+    let (c, _, mut other) = connect_client(port, "late", false).await;
+    assert!(c.state().await.users[&bid].listening_channels.contains(&1));
+    assert!(c.state().await.users[&bid].listening_gains.is_empty());
+    assert_eq!(b.state().await.users[&bid].listening_gains[&1], 0.5);
+    for (peer, room, code) in [(&b, 2, 13), (&c, 1, 12)] {
+        let mut events = peer.subscribe_events();
+        peer.set_listener(room, Some(1.)).await.unwrap();
+        wait_for_event(&mut events,wait,|e|matches!(e,MumbleEvent::PermissionDenied(d) if d.channel_id==Some(room)&&d.r#type==Some(code))).await.unwrap();
+        let state = peer.state().await;
+        assert!(!state.users[&state.session_id.unwrap()]
+            .listening_channels
+            .contains(&room));
+    }
+    a.send_channel_message(1, "games".into()).await.unwrap();
+    wait_for_event(
+        &mut rx,
+        wait,
+        |e| matches!(e,MumbleEvent::TextMessage(m) if m.actor==Some(aid)&&m.message=="games"),
+    )
+    .await
+    .unwrap();
+    let frame = |n| VoicePacket {
+        header: AudioHeader::Target(0),
+        sender_session: None,
+        frame_number: n,
+        opus_data: vec![0xf8, 255, 254],
+        positional_data: None,
+        volume_adjustment: None,
+        is_terminator: false,
+    };
+    a.send_audio(frame(1)).await.unwrap();
+    wait_for_event(&mut rx,wait,|e|matches!(e,MumbleEvent::UdpAudio(p) if p.sender_session==Some(aid)&&matches!(p.header,AudioHeader::Context(3))&&p.volume_adjustment==Some(0.5))).await.unwrap();
+    assert_eq!(b.state().await.user_channel(bid), Some(0));
+    let delivery =
+        |e: &MumbleEvent| matches!(e, MumbleEvent::UdpAudio(_) | MumbleEvent::TextMessage(_));
+    assert!(
+        wait_for_event(&mut other, Duration::from_millis(150), delivery)
+            .await
+            .is_none()
+    );
+    for revoke in [false, true] {
+        if revoke {
+            b.set_listener(1, Some(0.25)).await.unwrap();
+            wait_for_event(&mut rx,wait,|e|matches!(e,MumbleEvent::UserState(u) if u.session==Some(bid)&&u.listening_channel_add==[1])).await.unwrap();
+            b.replace_tokens(vec![access_token.clone()]).await.unwrap();
+        } else {
+            b.set_listener(1, None).await.unwrap();
+        }
+        for stream in [&mut rx, &mut other] {
+            wait_for_event(stream,wait,|e|matches!(e,MumbleEvent::UserState(u) if u.session==Some(bid)&&u.listening_channel_remove==[1])).await.unwrap();
+        }
+        assert!(b.state().await.users[&bid].listening_gains.is_empty());
+        a.send_audio(frame(2 + u64::from(revoke))).await.unwrap();
+        a.send_channel_message(1, "after".into()).await.unwrap();
+        assert!(
+            wait_for_event(&mut rx, Duration::from_millis(200), delivery)
+                .await
+                .is_none()
+        );
+    }
+    b.set_listener(1, Some(1.)).await.unwrap();
+    wait_for_event(&mut rx,wait,|e|matches!(e,MumbleEvent::PermissionDenied(d) if d.permission==Some(LISTEN)&&d.channel_id==Some(1))).await.unwrap();
+    assert_eq!(b.state().await.user_channel(bid), Some(0));
+    c.set_listener(1, Some(1.)).await.unwrap();
+    wait_for_event(
+        &mut other,
+        wait,
+        |e| matches!(e,MumbleEvent::UserState(u) if u.listening_channel_add==[1]),
+    )
+    .await
+    .unwrap();
+    a.send_audio(frame(4)).await.unwrap();
+    wait_for_event(
+        &mut other,
+        wait,
+        |e| matches!(e,MumbleEvent::UdpAudio(p) if matches!(p.header,AudioHeader::Context(3))),
+    )
+    .await
+    .unwrap();
 }
 
 // --- Test: silent channel drops audio ---

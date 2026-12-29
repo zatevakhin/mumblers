@@ -1,5 +1,146 @@
 mod common;
 
+#[tokio::test]
+async fn profile_blobs() {
+    let access_token = format!("{:x}", rand::random::<u128>());
+    use mumblers::{
+        messages::MumbleMessage,
+        proto::mumble::{ChannelState, RequestBlob, UserState},
+        server::PermissionRule,
+    };
+    let (port, _server) = start_server_with_config(ServerConfig {
+        groups: [("editor".into(), vec![access_token.clone()])].into(),
+        permissions: vec![PermissionRule {
+            channel: "Root".into(),
+            group: Some("editor".into()),
+            allow: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+    .await;
+    let a = common::voice_peer(port, "owner").await;
+    let b = common::voice_peer(port, "reader").await;
+    let id = a.state().await.session_id;
+    let mut rx = b.subscribe_events();
+    let wait = Duration::from_secs(2);
+    a.replace_tokens(vec![access_token]).await.unwrap();
+    let desc = |n| {
+        MumbleMessage::ChannelState(ChannelState {
+            channel_id: Some(0),
+            description: Some("d".repeat(n)),
+            ..Default::default()
+        })
+    };
+    b.send_message(desc(2)).await.unwrap();
+    wait_for_event(&mut rx, wait, |e| {
+        matches!(e, MumbleEvent::PermissionDenied(_))
+    })
+    .await
+    .unwrap();
+    b.send_message(MumbleMessage::UserState(UserState {
+        session: id,
+        comment: Some("forged".into()),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    wait_for_event(&mut rx, wait, |e| {
+        matches!(e, MumbleEvent::PermissionDenied(_))
+    })
+    .await
+    .unwrap();
+    for size in [127, 128, 131072, 0] {
+        let comment = "a".repeat(size);
+        let texture = vec![42; size];
+        a.send_message(MumbleMessage::UserState(UserState {
+            comment: Some(comment.clone()),
+            texture: Some(texture.clone()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let Some(MumbleEvent::UserState(ad)) = wait_for_event(
+            &mut rx,
+            wait,
+            |e| matches!(e,MumbleEvent::UserState(u) if u.session==id && u.actor==id),
+        )
+        .await
+        else {
+            panic!("missing update {size}")
+        };
+        a.send_message(desc(size)).await.unwrap();
+        let Some(MumbleEvent::ChannelState(ch))=wait_for_event(&mut rx,wait,|e|matches!(e,MumbleEvent::ChannelState(c) if c.description.is_some()||c.description_hash.is_some())).await else{panic!("missing description")};
+        if size < 128 {
+            assert_eq!(ad.comment.as_ref(), Some(&comment));
+            assert_eq!(ad.texture.as_ref(), Some(&texture));
+            assert_eq!(ch.description.unwrap().len(), size);
+        } else {
+            assert!(ad.comment.is_none() && ad.texture.is_none() && ch.description.is_none());
+            assert_eq!(ad.comment_hash.unwrap().len(), 20);
+            assert_eq!(ad.texture_hash.unwrap().len(), 20);
+            assert_eq!(ch.description_hash.unwrap().len(), 20);
+            let state = b.state().await;
+            let u = &state.users[&id.unwrap()];
+            assert!(u.comment.is_none() && u.texture.is_none());
+            b.request_blobs(RequestBlob {
+                session_comment: vec![id.unwrap()],
+                session_texture: vec![id.unwrap()],
+                channel_description: vec![0],
+            })
+            .await
+            .unwrap();
+            wait_for_event(&mut rx,wait,|e|matches!(e,MumbleEvent::UserState(u) if u.session==id&&u.comment.is_some()&&u.texture.is_some())).await.unwrap();
+            wait_for_event(
+                &mut rx,
+                wait,
+                |e| matches!(e,MumbleEvent::ChannelState(c) if c.description.is_some()),
+            )
+            .await
+            .unwrap();
+        }
+        let state = b.state().await;
+        let mut u = state.users[&id.unwrap()].clone();
+        let mut room = state.channels.lock().await.get(0).unwrap().clone();
+        u.apply_update(&UserState {
+            comment: Some("stale".repeat(30)),
+            texture: Some(vec![11; 128]),
+            ..Default::default()
+        });
+        room.update_from_message(&ChannelState {
+            description: Some("stale".repeat(30)),
+            ..Default::default()
+        });
+        assert_eq!(u.comment, Some(comment));
+        assert_eq!(u.texture, Some(texture));
+        assert_eq!(room.description, Some("d".repeat(size)));
+        assert_eq!(u.comment_hash.is_some(), size >= 128);
+        assert_eq!(u.texture_hash.is_some(), size >= 128);
+        assert_eq!(room.description_hash.is_some(), size >= 128);
+    }
+    for msg in [
+        desc(131073),
+        MumbleMessage::UserState(UserState {
+            comment: Some("x".repeat(131073)),
+            ..Default::default()
+        }),
+        MumbleMessage::UserState(UserState {
+            texture: Some(vec![7; 131073]),
+            ..Default::default()
+        }),
+    ] {
+        let raw = msg.encode().unwrap();
+        assert!(a.send_message(msg).await.is_err());
+        let mut denied = a.subscribe_events();
+        a.send_message(MumbleMessage::Unknown(raw)).await.unwrap();
+        wait_for_event(&mut denied, wait, |e| {
+            matches!(e, MumbleEvent::PermissionDenied(_))
+        })
+        .await
+        .unwrap();
+    }
+}
+
 use common::{start_server, start_server_with_config, wait_for_event};
 use mumblers::server::ServerConfig;
 use mumblers::{ConnectionConfig, MumbleConnection, MumbleEvent};
@@ -153,6 +294,11 @@ async fn self_mute_propagates_to_other_client() {
         if let MumbleEvent::UserState(us) = ev {
             us.session == Some(bob_session)
                 && us.self_mute == Some(true)
+                && us.mute.is_none()
+                && us.deaf.is_none()
+                && us.priority_speaker.is_none()
+                && us.suppress.is_none()
+                && us.recording.is_none()
                 && us.self_deaf == Some(true)
         } else {
             false
@@ -477,7 +623,10 @@ fn partial_channels_reject_cycles_and_prune_removed_links() {
     assert_eq!(c.temporary, Some(true));
     assert_eq!(c.is_enter_restricted, Some(true));
     assert_eq!(c.can_enter, Some(false));
-    assert_eq!(c.description_hash.as_deref(), Some(&[7][..]));
+    assert!(
+        c.description_hash.is_none(),
+        "explicit empty description clears its hash"
+    );
     assert_eq!(c.parent, Some(0));
     assert_eq!(c.links, [4]);
     assert_eq!(c.position, Some(-1));
@@ -585,7 +734,9 @@ async fn moderation_and_recording() {
         }))
         .await
         .unwrap();
-        wait_for_event(&mut events,wait,|e|matches!(e,MumbleEvent::UserState(u) if u.session==id && u.actor==id && u.mute==Some(true) && u.deaf==Some(true) && u.self_mute==Some(value) && u.self_deaf==Some(value) && u.recording==Some(value))).await.unwrap();
+        wait_for_event(&mut events,wait,|e|matches!(e,MumbleEvent::UserState(u) if u.session==id && u.actor==id && u.mute.is_none() && u.deaf.is_none() && u.self_mute==Some(value) && u.self_deaf==Some(value) && u.recording==Some(value))).await.unwrap();
+        let merged = &b.state().await.users[&id.unwrap()];
+        assert!(merged.mute && merged.deaf && merged.priority_speaker);
         wait_for_event(&mut events,wait,|e|matches!(e,MumbleEvent::TextMessage(m) if m.actor.is_none() && m.message.contains("member"))).await.unwrap();
     }
     b.unmute_user(id.unwrap()).await.unwrap();

@@ -548,6 +548,7 @@ dependencies = [
  "protoc-bin-vendored",
  "rand",
  "rcgen",
+ "ring",
  "rustls 0.23.34",
  "rustls-native-certs",
  "rustls-pemfile",

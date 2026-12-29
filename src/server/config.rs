@@ -66,6 +66,10 @@ pub struct ServerConfig {
     pub server_name: Option<String>,
     pub welcome_text: Option<String>,
     pub max_bandwidth: Option<u32>,
+    /// Answer modern extended UDP queries before login.
+    pub discovery: bool,
+    pub max_listeners_per_channel: Option<u32>,
+    pub max_listened_channels_per_user: Option<u32>,
     pub allow_anonymous: Option<bool>,
     #[cfg_attr(feature = "config", serde(default = "default_channel_name"))]
     pub default_channel: String,
@@ -112,6 +116,9 @@ impl Default for ServerConfig {
             server_name: Some("mumblers".to_string()),
             welcome_text: Some("Welcome".to_string()),
             max_bandwidth: Some(72000),
+            discovery: true,
+            max_listeners_per_channel: None,
+            max_listened_channels_per_user: None,
             allow_anonymous: Some(true),
             default_channel: default_channel_name(),
             channels: Vec::new(),
@@ -186,6 +193,13 @@ impl ServerConfig {
         self.bind_host
             .parse::<std::net::IpAddr>()
             .map_err(|_| "bind_host must be an IP address")?;
+        for text in self
+            .channels
+            .iter()
+            .filter_map(|ch| ch.description.as_deref())
+        {
+            self.policy().check_blob(text)?;
+        }
         if self.password.as_ref().is_some_and(String::is_empty) {
             return Err("configured password cannot be empty".into());
         }
@@ -235,7 +249,7 @@ impl ServerConfig {
             {
                 return Err("unknown or ambiguous permission channel or group".into());
             }
-            if (rule.allow | rule.deny) & !(DEFAULT_RIGHTS | MODERATE | MOVE) != 0
+            if (rule.allow | rule.deny) & !(DEFAULT_RIGHTS | MODERATE | MOVE | 1) != 0
                 || rule.allow & rule.deny != 0
             {
                 return Err("unsupported or conflicting permission bits".into());
@@ -309,6 +323,17 @@ impl ServerConfig {
             udp_packets_per_second,
             |s: &str| s.parse().ok()
         );
+        field!(
+            "MUMBLE_MAX_LISTENERS_PER_CHANNEL",
+            max_listeners_per_channel,
+            |s: &str| s.parse().ok().map(Some)
+        );
+        field!(
+            "MUMBLE_MAX_LISTENED_CHANNELS_PER_USER",
+            max_listened_channels_per_user,
+            |s: &str| s.parse().ok().map(Some)
+        );
+        field!("MUMBLE_DISCOVERY", discovery, |s: &str| s.parse().ok());
         field!("MUMBLE_BIND_PORT", bind_port, |s: &str| s.parse().ok());
         field!("MUMBLE_UDP_BIND_PORT", udp_bind_port, |s: &str| s
             .parse()

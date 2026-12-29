@@ -149,7 +149,11 @@ pub enum TcpMessageKind {
     PermissionQuery,
     /// Server configuration limits sent after ServerSync.
     ServerConfig,
+    RequestBlob,
+    ContextActionModify,
+    ContextAction,
     SuggestConfig,
+    PluginDataTransmission,
     /// Any message that does not yet have an explicit mapping.
     Unknown(u16),
 }
@@ -175,7 +179,11 @@ impl TcpMessageKind {
             19 => TcpMessageKind::VoiceTarget,
             20 => TcpMessageKind::PermissionQuery,
             24 => TcpMessageKind::ServerConfig,
+            23 => TcpMessageKind::RequestBlob,
+            16 => TcpMessageKind::ContextActionModify,
+            17 => TcpMessageKind::ContextAction,
             25 => TcpMessageKind::SuggestConfig,
+            26 => TcpMessageKind::PluginDataTransmission,
             other => TcpMessageKind::Unknown(other),
         }
     }
@@ -200,7 +208,11 @@ impl TcpMessageKind {
             TcpMessageKind::VoiceTarget => 19,
             TcpMessageKind::PermissionQuery => 20,
             TcpMessageKind::ServerConfig => 24,
+            TcpMessageKind::RequestBlob => 23,
+            TcpMessageKind::ContextActionModify => 16,
+            TcpMessageKind::ContextAction => 17,
             TcpMessageKind::SuggestConfig => 25,
+            TcpMessageKind::PluginDataTransmission => 26,
             TcpMessageKind::Unknown(value) => value,
         }
     }
@@ -333,7 +345,11 @@ pub enum MumbleMessage {
     VoiceTarget(VoiceTarget),
     PermissionQuery(crate::proto::mumble::PermissionQuery),
     ServerConfig(ServerConfig),
+    RequestBlob(crate::proto::mumble::RequestBlob),
+    ContextActionModify(crate::proto::mumble::ContextActionModify),
+    ContextAction(crate::proto::mumble::ContextAction),
     SuggestConfig(crate::proto::mumble::SuggestConfig),
+    PluginDataTransmission(crate::proto::mumble::PluginDataTransmission),
     /// Message type not yet modeled by this enum.
     Unknown(MessageEnvelope),
 }
@@ -358,7 +374,11 @@ impl MumbleMessage {
             MumbleMessage::CodecVersion(_) => TcpMessageKind::CodecVersion,
             MumbleMessage::PermissionQuery(_) => TcpMessageKind::PermissionQuery,
             MumbleMessage::VoiceTarget(_) => TcpMessageKind::VoiceTarget,
+            MumbleMessage::RequestBlob(_) => TcpMessageKind::RequestBlob,
+            MumbleMessage::ContextActionModify(_) => TcpMessageKind::ContextActionModify,
+            MumbleMessage::ContextAction(_) => TcpMessageKind::ContextAction,
             MumbleMessage::SuggestConfig(_) => TcpMessageKind::SuggestConfig,
+            MumbleMessage::PluginDataTransmission(_) => TcpMessageKind::PluginDataTransmission,
             MumbleMessage::ServerConfig(_) => TcpMessageKind::ServerConfig,
             MumbleMessage::Unknown(envelope) => envelope.kind,
         }
@@ -390,7 +410,17 @@ impl MumbleMessage {
                 MessageEnvelope::try_from_message(self.kind(), msg)
             }
             MumbleMessage::VoiceTarget(msg) => MessageEnvelope::try_from_message(self.kind(), msg),
+            MumbleMessage::RequestBlob(msg) => MessageEnvelope::try_from_message(self.kind(), msg),
+            MumbleMessage::ContextActionModify(msg) => {
+                MessageEnvelope::try_from_message(self.kind(), msg)
+            }
+            MumbleMessage::ContextAction(msg) => {
+                MessageEnvelope::try_from_message(self.kind(), msg)
+            }
             MumbleMessage::SuggestConfig(msg) => {
+                MessageEnvelope::try_from_message(self.kind(), msg)
+            }
+            MumbleMessage::PluginDataTransmission(msg) => {
                 MessageEnvelope::try_from_message(self.kind(), msg)
             }
             MumbleMessage::ServerConfig(msg) => MessageEnvelope::try_from_message(self.kind(), msg),
@@ -513,11 +543,43 @@ impl TryFrom<MessageEnvelope> for MumbleMessage {
                     kind: TcpMessageKind::VoiceTarget,
                     source,
                 })?,
+            TcpMessageKind::RequestBlob => {
+                crate::proto::mumble::RequestBlob::decode(envelope.payload.as_slice())
+                    .map(MumbleMessage::RequestBlob)
+                    .map_err(|source| MessageDecodeError::Decode {
+                        kind: TcpMessageKind::RequestBlob,
+                        source,
+                    })?
+            }
+            TcpMessageKind::ContextActionModify => {
+                crate::proto::mumble::ContextActionModify::decode(envelope.payload.as_slice())
+                    .map(MumbleMessage::ContextActionModify)
+                    .map_err(|source| MessageDecodeError::Decode {
+                        kind: TcpMessageKind::ContextActionModify,
+                        source,
+                    })?
+            }
+            TcpMessageKind::ContextAction => {
+                crate::proto::mumble::ContextAction::decode(envelope.payload.as_slice())
+                    .map(MumbleMessage::ContextAction)
+                    .map_err(|source| MessageDecodeError::Decode {
+                        kind: TcpMessageKind::ContextAction,
+                        source,
+                    })?
+            }
             TcpMessageKind::SuggestConfig => {
                 crate::proto::mumble::SuggestConfig::decode(envelope.payload.as_slice())
                     .map(MumbleMessage::SuggestConfig)
                     .map_err(|source| MessageDecodeError::Decode {
                         kind: TcpMessageKind::SuggestConfig,
+                        source,
+                    })?
+            }
+            TcpMessageKind::PluginDataTransmission => {
+                crate::proto::mumble::PluginDataTransmission::decode(envelope.payload.as_slice())
+                    .map(MumbleMessage::PluginDataTransmission)
+                    .map_err(|source| MessageDecodeError::Decode {
+                        kind: TcpMessageKind::PluginDataTransmission,
                         source,
                     })?
             }
@@ -542,6 +604,21 @@ where
         .encode()
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     envelope.write_to(writer).await
+}
+
+impl crate::proto::mumble::PluginDataTransmission {
+    pub(crate) fn valid_content(&self) -> bool {
+        self.data_id
+            .as_ref()
+            .is_some_and(|id| !id.is_empty() && id.len() <= 100)
+            && self
+                .data
+                .as_ref()
+                .is_some_and(|bytes| !bytes.is_empty() && bytes.len() <= 1024)
+    }
+    pub(crate) fn valid_request(&self) -> bool {
+        self.valid_content() && (1..=64).contains(&self.receiver_sessions.len())
+    }
 }
 
 #[cfg(test)]
