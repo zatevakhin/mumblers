@@ -229,6 +229,11 @@ async fn text_message_to_channel_user_is_not_in() {
     init_tracing();
 
     let cfg = ServerConfig {
+        permissions: vec![mumblers::server::PermissionRule {
+            channel: "Other".into(),
+            deny: mumblers::server::TEXT,
+            ..Default::default()
+        }],
         default_channel: "Lobby".to_string(),
         channels: vec![
             ChannelConfig {
@@ -275,6 +280,7 @@ async fn text_message_to_channel_user_is_not_in() {
     let mut alice_rx = alice.subscribe_events();
     while alice_rx.try_recv().is_ok() {}
 
+    let mut bob_rx = bob.subscribe_events();
     // Alice sends text to "Other" channel (she's not in it)
     let text = mumblers::proto::mumble::TextMessage {
         channel_id: vec![other_id],
@@ -286,7 +292,7 @@ async fn text_message_to_channel_user_is_not_in() {
         .await
         .expect("alice send text to Other");
 
-    // Server should deny it: alice is not in the target channel
+    // Destination policy, not sender membership, controls cross-channel text.
     let denied = wait_for_event(
         &mut alice_rx,
         Duration::from_secs(3),
@@ -296,6 +302,14 @@ async fn text_message_to_channel_user_is_not_in() {
     assert!(
         denied.is_some(),
         "alice should receive PermissionDenied for cross-channel text"
+    );
+    assert!(
+        wait_for_event(&mut bob_rx, Duration::from_millis(150), |e| matches!(
+            e,
+            MumbleEvent::TextMessage(_)
+        ))
+        .await
+        .is_none()
     );
 }
 
@@ -557,4 +571,56 @@ async fn departure_discards_pending_pcm() {
         .await
         .is_none()
     );
+}
+#[tokio::test]
+async fn moderator_controls_delivery() {
+    let access_token = format!("{:x}", rand::random::<u128>());
+    use mumblers::{proto::mumble::UserState, server::PermissionRule};
+    let cfg = ServerConfig {
+        groups: [("mods".into(), vec![access_token.clone()])].into(),
+        permissions: vec![PermissionRule {
+            channel: "Root".into(),
+            group: Some("mods".into()),
+            allow: 16,
+            deny: 0,
+        }],
+        ..Default::default()
+    };
+    let (port, _) = start_server_with_config(cfg).await;
+    let (mod_peer, _, mut events) = connect_client(port, "Mod", false).await;
+    let (speaker, id, _) = connect_client(port, "Member", true).await;
+    mod_peer.replace_tokens(vec![access_token]).await.unwrap();
+    for (i, suppressed) in [false, true, false].into_iter().enumerate() {
+        mod_peer
+            .send_message(MumbleMessage::UserState(UserState {
+                session: Some(id),
+                suppress: Some(suppressed),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        wait_for_event(&mut events,Duration::from_secs(2),|e|matches!(e,MumbleEvent::UserState(u) if u.session==Some(id)&&u.suppress==Some(suppressed)&&u.actor.is_some())).await.unwrap();
+        speaker
+            .send_audio(VoicePacket {
+                header: AudioHeader::Target(0),
+                frame_number: i as u64,
+                opus_data: vec![248, 255, 254],
+                sender_session: None,
+                volume_adjustment: None,
+                positional_data: None,
+                is_terminator: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_for_event(
+                &mut events,
+                Duration::from_millis(300),
+                |e| matches!(e,MumbleEvent::UdpAudio(p) if p.sender_session==Some(id))
+            )
+            .await
+            .is_some(),
+            !suppressed
+        );
+    }
 }

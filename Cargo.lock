@@ -536,6 +536,7 @@ name = "mumblers"
 version = "0.2.7"
 dependencies = [
  "aes",
+ "base64",
  "bytes",
  "cipher",
  "clap",

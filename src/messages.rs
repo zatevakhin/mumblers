@@ -41,8 +41,8 @@ pub(crate) fn modern(version: &Version) -> bool {
 
 /// Size of the Mumble TCP framing header in bytes.
 pub const TCP_PREAMBLE_SIZE: usize = 6;
-/// Umurmur-compatible maximum TCP payload size (BUFSIZE 8192 - preamble).
-pub const MAX_TCP_FRAME_SIZE: usize = 8192 - TCP_PREAMBLE_SIZE;
+/// Maximum Mumble control payload, excluding the six-byte header.
+pub const MAX_TCP_FRAME_SIZE: usize = 0x7f_ffff;
 
 /// Stateful TCP frame decoder (umurmur-style).
 ///
@@ -50,7 +50,7 @@ pub const MAX_TCP_FRAME_SIZE: usize = 8192 - TCP_PREAMBLE_SIZE;
 /// desynchronization when frames arrive fragmented.
 #[derive(Debug)]
 pub struct TcpFrameDecoder {
-    rxbuf: [u8; 8192],
+    rxbuf: Vec<u8>,
     rxcount: usize,
     msgsize: Option<usize>,
 }
@@ -64,7 +64,7 @@ impl Default for TcpFrameDecoder {
 impl TcpFrameDecoder {
     pub fn new() -> Self {
         Self {
-            rxbuf: [0u8; 8192],
+            rxbuf: vec![0; TCP_PREAMBLE_SIZE],
             rxcount: 0,
             msgsize: None,
         }
@@ -92,34 +92,8 @@ impl TcpFrameDecoder {
             }
 
             if self.msgsize.is_none() && self.rxcount >= TCP_PREAMBLE_SIZE {
-                let msg_type = u16::from_be_bytes([self.rxbuf[0], self.rxbuf[1]]);
-                let length = u32::from_be_bytes([
-                    self.rxbuf[2],
-                    self.rxbuf[3],
-                    self.rxbuf[4],
-                    self.rxbuf[5],
-                ]) as usize;
-
-                if length > MAX_TCP_FRAME_SIZE {
-                    let header = [
-                        self.rxbuf[0],
-                        self.rxbuf[1],
-                        self.rxbuf[2],
-                        self.rxbuf[3],
-                        self.rxbuf[4],
-                        self.rxbuf[5],
-                    ];
-                    self.rxcount = 0;
-                    self.msgsize = None;
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "frame too large: {length} bytes (type={msg_type}, header={:02x?})",
-                            header
-                        ),
-                    ));
-                }
-
+                let length = payload_length(&self.rxbuf)?;
+                self.rxbuf.resize(TCP_PREAMBLE_SIZE + length, 0);
                 self.msgsize = Some(length);
             }
 
@@ -172,8 +146,10 @@ pub enum TcpMessageKind {
     CodecVersion,
     /// Voice target registration for whisper/shout.
     VoiceTarget,
+    PermissionQuery,
     /// Server configuration limits sent after ServerSync.
     ServerConfig,
+    SuggestConfig,
     /// Any message that does not yet have an explicit mapping.
     Unknown(u16),
 }
@@ -197,7 +173,9 @@ impl TcpMessageKind {
             21 => TcpMessageKind::CodecVersion,
             15 => TcpMessageKind::CryptSetup,
             19 => TcpMessageKind::VoiceTarget,
+            20 => TcpMessageKind::PermissionQuery,
             24 => TcpMessageKind::ServerConfig,
+            25 => TcpMessageKind::SuggestConfig,
             other => TcpMessageKind::Unknown(other),
         }
     }
@@ -220,7 +198,9 @@ impl TcpMessageKind {
             TcpMessageKind::CodecVersion => 21,
             TcpMessageKind::CryptSetup => 15,
             TcpMessageKind::VoiceTarget => 19,
+            TcpMessageKind::PermissionQuery => 20,
             TcpMessageKind::ServerConfig => 24,
+            TcpMessageKind::SuggestConfig => 25,
             TcpMessageKind::Unknown(value) => value,
         }
     }
@@ -265,6 +245,7 @@ impl MessageEnvelope {
         W: AsyncWrite + Unpin,
     {
         let id = self.kind.as_id();
+        self.validate_size()?;
         let length = self.payload.len() as u32;
 
         let mut header = [0u8; TCP_PREAMBLE_SIZE];
@@ -277,14 +258,36 @@ impl MessageEnvelope {
         Ok(())
     }
 
-    /// Serialize the envelope into a contiguous byte buffer.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    pub(crate) fn validate_size(&self) -> io::Result<()> {
+        if self.payload.len() > MAX_TCP_FRAME_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "control payload exceeds 0x7fffff bytes",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Serialize a bounded envelope into a contiguous byte buffer.
+    pub fn to_bytes(&self) -> io::Result<Vec<u8>> {
+        self.validate_size()?;
         let mut bytes = Vec::with_capacity(TCP_PREAMBLE_SIZE + self.payload.len());
         bytes.extend_from_slice(&self.kind.as_id().to_be_bytes());
         bytes.extend_from_slice(&(self.payload.len() as u32).to_be_bytes());
         bytes.extend_from_slice(&self.payload);
-        bytes
+        Ok(bytes)
     }
+}
+
+fn payload_length(header: &[u8]) -> io::Result<usize> {
+    let length = u32::from_be_bytes([header[2], header[3], header[4], header[5]]) as usize;
+    if length > MAX_TCP_FRAME_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("frame too large: {length} bytes"),
+        ));
+    }
+    Ok(length)
 }
 
 /// Read a single message from the wire using the standard Mumble framing.
@@ -296,14 +299,7 @@ where
     reader.read_exact(&mut header).await?;
 
     let msg_type = u16::from_be_bytes([header[0], header[1]]);
-    let length = u32::from_be_bytes([header[2], header[3], header[4], header[5]]) as usize;
-    if length > MAX_TCP_FRAME_SIZE {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("frame too large: {length} bytes"),
-        ));
-    }
-
+    let length = payload_length(&header)?;
     let mut payload = vec![0u8; length];
     reader.read_exact(&mut payload).await?;
 
@@ -335,7 +331,9 @@ pub enum MumbleMessage {
     PermissionDenied(crate::proto::mumble::PermissionDenied),
     CodecVersion(CodecVersion),
     VoiceTarget(VoiceTarget),
+    PermissionQuery(crate::proto::mumble::PermissionQuery),
     ServerConfig(ServerConfig),
+    SuggestConfig(crate::proto::mumble::SuggestConfig),
     /// Message type not yet modeled by this enum.
     Unknown(MessageEnvelope),
 }
@@ -358,7 +356,9 @@ impl MumbleMessage {
             MumbleMessage::PermissionDenied(_) => TcpMessageKind::PermissionDenied,
             MumbleMessage::CryptSetup(_) => TcpMessageKind::CryptSetup,
             MumbleMessage::CodecVersion(_) => TcpMessageKind::CodecVersion,
+            MumbleMessage::PermissionQuery(_) => TcpMessageKind::PermissionQuery,
             MumbleMessage::VoiceTarget(_) => TcpMessageKind::VoiceTarget,
+            MumbleMessage::SuggestConfig(_) => TcpMessageKind::SuggestConfig,
             MumbleMessage::ServerConfig(_) => TcpMessageKind::ServerConfig,
             MumbleMessage::Unknown(envelope) => envelope.kind,
         }
@@ -386,7 +386,13 @@ impl MumbleMessage {
                 MessageEnvelope::try_from_message(self.kind(), msg)
             }
             MumbleMessage::CodecVersion(msg) => MessageEnvelope::try_from_message(self.kind(), msg),
+            MumbleMessage::PermissionQuery(msg) => {
+                MessageEnvelope::try_from_message(self.kind(), msg)
+            }
             MumbleMessage::VoiceTarget(msg) => MessageEnvelope::try_from_message(self.kind(), msg),
+            MumbleMessage::SuggestConfig(msg) => {
+                MessageEnvelope::try_from_message(self.kind(), msg)
+            }
             MumbleMessage::ServerConfig(msg) => MessageEnvelope::try_from_message(self.kind(), msg),
             MumbleMessage::Unknown(envelope) => Ok(envelope.clone()),
         }
@@ -493,12 +499,28 @@ impl TryFrom<MessageEnvelope> for MumbleMessage {
                         source,
                     })?
             }
+            TcpMessageKind::PermissionQuery => {
+                crate::proto::mumble::PermissionQuery::decode(envelope.payload.as_slice())
+                    .map(MumbleMessage::PermissionQuery)
+                    .map_err(|source| MessageDecodeError::Decode {
+                        kind: TcpMessageKind::PermissionQuery,
+                        source,
+                    })?
+            }
             TcpMessageKind::VoiceTarget => VoiceTarget::decode(envelope.payload.as_slice())
                 .map(MumbleMessage::VoiceTarget)
                 .map_err(|source| MessageDecodeError::Decode {
                     kind: TcpMessageKind::VoiceTarget,
                     source,
                 })?,
+            TcpMessageKind::SuggestConfig => {
+                crate::proto::mumble::SuggestConfig::decode(envelope.payload.as_slice())
+                    .map(MumbleMessage::SuggestConfig)
+                    .map_err(|source| MessageDecodeError::Decode {
+                        kind: TcpMessageKind::SuggestConfig,
+                        source,
+                    })?
+            }
             TcpMessageKind::ServerConfig => ServerConfig::decode(envelope.payload.as_slice())
                 .map(MumbleMessage::ServerConfig)
                 .map_err(|source| MessageDecodeError::Decode {
@@ -526,6 +548,52 @@ where
 mod tests {
     use super::*;
     use tokio::io::{duplex, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn both_decoders_and_writer_enforce_payload_boundary() {
+        let kind = TcpMessageKind::Unknown(65535);
+        let mut frame = MessageEnvelope::new(kind, vec![42; 0x7fffff]);
+        let mut bytes = Vec::new();
+        frame.write_to(&mut bytes).await.unwrap();
+        assert_eq!(
+            read_envelope(&mut bytes.as_slice())
+                .await
+                .unwrap()
+                .payload
+                .len(),
+            0x7fffff
+        );
+        assert_eq!(
+            TcpFrameDecoder::new()
+                .read_next(&mut bytes.as_slice())
+                .await
+                .unwrap()
+                .payload,
+            frame.payload
+        );
+        frame.payload.push(1);
+        bytes.clear();
+        assert!(frame.write_to(&mut bytes).await.is_err());
+        assert!(bytes.is_empty());
+        for (wire, kind) in [
+            (&[0, 1, 0, 128, 0, 0][..], io::ErrorKind::InvalidData),
+            (&[0, 1, 0][..], io::ErrorKind::UnexpectedEof),
+            (&[0, 1, 0, 0, 0, 2, 1][..], io::ErrorKind::UnexpectedEof),
+        ] {
+            assert_eq!(
+                read_envelope(&mut &wire[..]).await.unwrap_err().kind(),
+                kind
+            );
+            assert_eq!(
+                TcpFrameDecoder::new()
+                    .read_next(&mut &wire[..])
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                kind
+            );
+        }
+    }
 
     fn golden_version_message() -> Version {
         Version {
@@ -574,7 +642,7 @@ mod tests {
         let version = golden_version_message();
         let envelope =
             MessageEnvelope::try_from_message(TcpMessageKind::Version, &version).unwrap();
-        let bytes = envelope.to_bytes();
+        let bytes = envelope.to_bytes().unwrap();
 
         assert_eq!(
             bytes,

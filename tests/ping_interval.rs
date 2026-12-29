@@ -99,6 +99,8 @@ async fn mixed_traffic_and_replayed_pong_do_not_renew_deadline() {
                 version_v1: Some(0x105ff),
                 ..Default::default()
             }),
+            common::minimal_roster(9)[0].clone(),
+            common::minimal_roster(9)[1].clone(),
             MumbleMessage::ServerSync(ServerSync {
                 session: Some(9),
                 ..Default::default()

@@ -222,3 +222,61 @@ fn test_channel_operations_edge_cases() {
     let text_message = channels.send_channel_message(999, "test".to_string());
     assert_eq!(text_message.channel_id, vec![999]);
 }
+
+mod common;
+#[tokio::test]
+async fn lobby_paths_are_not_interchangeable() {
+    use mumblers::server::{ChannelConfig, ServerConfig};
+    let channels = [
+        ("Work", "Root"),
+        ("Games", "Root"),
+        ("Lobby", "Work"),
+        ("Lobby", "Games"),
+    ]
+    .map(|(name, parent)| ChannelConfig {
+        name: name.into(),
+        parent: Some(parent.into()),
+        description: None,
+        position: None,
+        noenter: None,
+        silent: None,
+        max_users: None,
+    });
+    let (port, _) = common::start_server_with_config(ServerConfig {
+        channels: channels.into(),
+        ..Default::default()
+    })
+    .await;
+    let c = common::voice_peer(port, "visitor").await;
+    let mut rx = c.subscribe_events();
+    let state = c.state().await;
+    assert!(c.join_channel_by_name("Lobby").await.is_err());
+    assert!(c
+        .move_user_to_channel_by_names("visitor", "Lobby")
+        .await
+        .is_err());
+    assert!(c
+        .send_channel_message_by_name("Lobby", "ambiguous".into())
+        .await
+        .is_err());
+    assert!(c.join_channel(999).await.is_err());
+    let games = state
+        .channels
+        .lock()
+        .await
+        .find_by_tree(vec!["Games".into(), "Lobby".into()])
+        .unwrap()
+        .channel_id;
+    c.join_channel_by_name("Games/Lobby").await.unwrap();
+    common::wait_for_event(&mut rx, std::time::Duration::from_secs(2), |e| match e {
+        mumblers::MumbleEvent::UserState(u) => {
+            assert_eq!(u.channel_id, Some(games));
+            true
+        }
+        mumblers::MumbleEvent::TextMessage(_) => panic!("unexpected text"),
+        _ => false,
+    })
+    .await
+    .unwrap();
+    c.join_channel(games).await.unwrap();
+}

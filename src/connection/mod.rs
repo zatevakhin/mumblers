@@ -29,17 +29,90 @@ use crate::messages::{
     TcpMessageKind,
 };
 use crate::proto::mumble::{
-    reject::RejectType, Authenticate, ChannelRemove, ChannelState, CodecVersion, CryptSetup,
-    PermissionDenied, TextMessage, UserRemove, UserState, Version,
+    Authenticate, ChannelRemove, ChannelState, CodecVersion, CryptSetup, PermissionDenied,
+    TextMessage, UserRemove, UserState, Version,
 };
 use crate::state::VoiceRoute;
 use crate::state::{ClientState, UdpState};
 use crate::udp::UdpTunnel;
 
+/// A state observation, never a delivery receipt or proof of causation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JoinOutcome {
+    Observed,
+    Refused(PermissionDenied),
+    Indeterminate,
+}
+
+/// A locally accepted join. Dropping this handle does not cancel the request.
+pub struct PendingJoin(tokio::sync::oneshot::Receiver<JoinOutcome>);
+impl PendingJoin {
+    /// Wait at most `limit` for an authoritative observation. A deadline,
+    /// ambiguous refusal or loss of the control session is indeterminate.
+    pub async fn wait(self, limit: Duration) -> JoinOutcome {
+        timeout(limit, self.0)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(JoinOutcome::Indeterminate)
+    }
+}
+
+type Observer = tokio::sync::oneshot::Sender<JoinOutcome>;
+#[derive(Default)]
+struct Joins {
+    // Count even unobserved/expired submissions: a delayed refusal has no ID.
+    rooms: std::collections::HashMap<u32, RoomWaiters>,
+}
+#[derive(Default)]
+struct RoomWaiters {
+    submitted: usize,
+    observers: Vec<Observer>,
+}
+impl Joins {
+    fn sent(&mut self, room: u32, observer: Option<Observer>) {
+        let pending = self.rooms.entry(room).or_default();
+        pending.submitted = pending.submitted.saturating_add(1);
+        pending.observers.retain(|tx| !tx.is_closed());
+        if let Some(tx) = observer {
+            pending.observers.push(tx);
+        }
+    }
+    fn observed(&mut self, room: u32) {
+        if let Some(pending) = self.rooms.remove(&room) {
+            for tx in pending.observers {
+                let _ = tx.send(JoinOutcome::Observed);
+            }
+        }
+    }
+    fn denied(&mut self, session: u32, d: PermissionDenied) {
+        use crate::proto::mumble::permission_denied::DenyType;
+        let Some(room) = d.channel_id else { return };
+        if d.session != Some(session)
+            || !(d.permission == Some(4) || d.r#type == Some(DenyType::ChannelFull as i32))
+        {
+            return;
+        }
+        let Some(pending) = self.rooms.get_mut(&room) else {
+            return;
+        };
+        if pending.submitted == 1 {
+            if let Some(tx) = pending.observers.pop() {
+                let _ = tx.send(JoinOutcome::Refused(d));
+            }
+            self.rooms.remove(&room);
+        } else {
+            // No protocol request ID: do not choose a winner among competing joins.
+            pending.observers.clear();
+            pending.submitted -= 1;
+        }
+    }
+}
+
 enum ConnectionCommand {
     Ping,
     Audio(VoicePacket),
-    Message(Box<MumbleMessage>),
+    Message(MessageEnvelope, Option<Observer>),
 }
 
 #[derive(Clone, Debug)]
@@ -87,7 +160,9 @@ pub enum MumbleEvent {
     UserRemove(UserRemove),
     TextMessage(TextMessage),
     PermissionDenied(PermissionDenied),
+    PermissionQuery(crate::proto::mumble::PermissionQuery),
     ServerConfig(crate::proto::mumble::ServerConfig),
+    SuggestConfig(crate::proto::mumble::SuggestConfig),
     /// Connection was lost or timed out.
     Disconnected {
         reason: String,
@@ -113,8 +188,7 @@ pub struct MumbleConnection {
     udp_ready: Arc<tokio::sync::Notify>,
     #[cfg(feature = "audio")]
     audio_playback: Option<Arc<AudioPlaybackManager>>,
-    #[cfg(feature = "audio")]
-    audio_task: Option<JoinHandle<()>>,
+    attempted: bool,
     udp_target: Option<SocketAddr>,
 }
 
@@ -136,13 +210,12 @@ impl MumbleConnection {
             udp_ready: Arc::new(tokio::sync::Notify::new()),
             #[cfg(feature = "audio")]
             audio_playback: playback,
-            #[cfg(feature = "audio")]
-            audio_task: None,
+            attempted: false,
             udp_target: None,
         }
     }
 
-    /// Establish a TLS connection to the configured server and read the initial Version message.
+    /// Verify TLS and complete login through ServerSync within one connection budget.
     pub async fn connect(&mut self) -> Result<(), MumbleError> {
         if self.config.ping_interval.is_zero()
             || self.config.pong_timeout <= self.config.ping_interval
@@ -151,31 +224,42 @@ impl MumbleConnection {
                 "Ping interval must be positive and shorter than pong timeout".into(),
             ));
         }
-        if self.config.username.trim().is_empty() {
-            return Err(MumbleError::InvalidConfig(
-                "username may not be empty".into(),
-            ));
-        }
-
         if self.config.reconnect {
             return Err(MumbleError::Unimplemented("automatic reconnect"));
         }
 
-        let tcp_future = TcpStream::connect((self.config.host.as_str(), self.config.port));
-        let tcp_stream = match timeout(self.config.connect_timeout, tcp_future).await {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(err)) => return Err(MumbleError::Network(err)),
-            Err(_) => {
-                return Err(MumbleError::Network(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "TCP connect timeout",
-                )));
+        if self.attempted {
+            self.close().await?;
+            self.shared_state = Arc::new(Mutex::new(ClientState::default()));
+            self.event_tx = broadcast::channel(256).0;
+            self.udp_ready = Arc::new(tokio::sync::Notify::new());
+            #[cfg(feature = "audio")]
+            {
+                self.audio_playback = Some(Arc::new(AudioPlaybackManager::new()));
             }
-        };
+        }
+        self.attempted = true;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(self.config.connect_timeout)
+            .ok_or_else(|| MumbleError::InvalidConfig("connection timeout out of range".into()))?;
+        let attempt = tokio::time::timeout_at(deadline, self.synchronize(deadline))
+            .await
+            .unwrap_or_else(|_| Err(startup_timeout()));
+        match attempt {
+            Ok(stream) => self.spawn_connection_task(stream).await,
+            Err(error) => {
+                self.server_version = None;
+                self.udp_target = None;
+                *self.shared_state.lock().await = ClientState::default();
+                Err(error)
+            }
+        }
+    }
 
-        tcp_stream.set_nodelay(true)?;
-        self.udp_target = Some(tcp_stream.peer_addr().map_err(MumbleError::Network)?);
-
+    async fn synchronize(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<TlsStream<TcpStream>, MumbleError> {
         let server_name_str = self
             .config
             .tls_server_name
@@ -185,26 +269,35 @@ impl MumbleConnection {
         let server_name = ServerName::try_from(server_name_str.to_string())
             .map_err(|_| MumbleError::InvalidConfig("invalid TLS server name".into()))?;
 
-        let connector = create_tls_connector(self.config.accept_invalid_certs)?;
-        let mut tls_stream = connector.connect(server_name, tcp_stream).await?;
+        // Platform root discovery may block. Do not hold an open socket while it runs.
+        let tls = ConnectionConfig {
+            trust_roots: self.config.trust_roots.clone(),
+            client_identity: self.config.client_identity.clone(),
+            accept_invalid_certs: self.config.accept_invalid_certs,
+            ..Default::default()
+        };
+        let connector = tokio::task::spawn_blocking(move || create_tls_connector(&tls))
+            .await
+            .map_err(|_| MumbleError::InvalidConfig("TLS setup failed".into()))??;
+        let tcp_stream = TcpStream::connect((self.config.host.as_str(), self.config.port)).await?;
+        tcp_stream.set_nodelay(true)?;
+        self.udp_target = Some(tcp_stream.peer_addr()?);
+        let mut tls_stream = connector
+            .connect(server_name, tcp_stream)
+            .await
+            .map_err(startup_io)?;
 
         self.server_version = None;
+        let mut root_seen = false;
         send_version(&mut tls_stream).await?;
         send_authenticate(&mut tls_stream, &self.config).await?;
 
         loop {
-            let envelope =
-                match timeout(self.config.connect_timeout, read_envelope(&mut tls_stream)).await {
-                    Ok(Ok(envelope)) => envelope,
-                    Ok(Err(err)) => return Err(MumbleError::Network(err)),
-                    Err(_) => {
-                        return Err(MumbleError::Network(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "handshake message timeout",
-                        )))
-                    }
-                };
-
+            // Ready reads may not yield to Tokio's timer when frames arrive continuously.
+            if tokio::time::Instant::now() >= deadline {
+                return Err(startup_timeout());
+            }
+            let envelope = read_envelope(&mut tls_stream).await.map_err(startup_io)?;
             let message = match MumbleMessage::try_from(envelope) {
                 Ok(message) => message,
                 Err(MessageDecodeError::Decode { kind, source }) => {
@@ -226,6 +319,24 @@ impl MumbleConnection {
                 }
                 MumbleMessage::ServerSync(sync) => {
                     let mut state = self.shared_state.lock().await;
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(startup_timeout());
+                    }
+                    let self_room = sync.session.and_then(|id| state.user_channel(id));
+                    if !root_seen
+                        || state
+                            .channels
+                            .lock()
+                            .await
+                            .get(self_room.ok_or_else(|| {
+                                MumbleError::Protocol("ServerSync missing self".into())
+                            })?)
+                            .is_none()
+                    {
+                        return Err(MumbleError::Protocol(
+                            "ServerSync missing root or membership channel".into(),
+                        ));
+                    }
                     state.modern = self.server_version.is_some();
                     state.is_connected = true;
                     state.session_id = sync.session;
@@ -249,17 +360,13 @@ impl MumbleConnection {
                     let _ = self.event_tx.send(MumbleEvent::CodecVersion(codec));
                 }
                 MumbleMessage::Reject(reject) => {
-                    let mut reason = reject
-                        .reason
-                        .unwrap_or_else(|| "unknown reason".to_string());
-                    if let Some(value) = reject.r#type {
-                        if let Ok(kind) = RejectType::try_from(value) {
-                            reason = format!("{kind:?}: {reason}");
-                        }
-                    }
-                    return Err(MumbleError::Rejected(reason));
+                    return Err(MumbleError::Rejected {
+                        code: reject.r#type,
+                        reason: reject.reason.unwrap_or_default(),
+                    });
                 }
                 MumbleMessage::ChannelState(message) => {
+                    root_seen |= message.channel_id == Some(0) && message.parent.is_none();
                     apply_channel_state_update(&self.shared_state, &message).await;
                     let _ = self.event_tx.send(MumbleEvent::ChannelState(message));
                 }
@@ -284,12 +391,27 @@ impl MumbleConnection {
                 MumbleMessage::TextMessage(message) => {
                     let _ = self.event_tx.send(MumbleEvent::TextMessage(message));
                 }
+                MumbleMessage::PermissionQuery(query) => {
+                    let mut state = self.shared_state.lock().await;
+                    if query.flush == Some(true) {
+                        state.channel_permissions.clear();
+                    }
+                    if let (Some(id), Some(mask)) = (query.channel_id, query.permissions) {
+                        state.channel_permissions.insert(id, mask);
+                    }
+                    let _ = self.event_tx.send(MumbleEvent::PermissionQuery(query));
+                }
                 MumbleMessage::PermissionDenied(message) => {
                     let _ = self.event_tx.send(MumbleEvent::PermissionDenied(message));
                 }
                 MumbleMessage::ServerConfig(sc) => {
                     let mut state = self.shared_state.lock().await;
-                    state.server_config = Some(sc);
+                    state.merge_policy(&sc);
+                    let _ = self.event_tx.send(MumbleEvent::ServerConfig(sc));
+                }
+                MumbleMessage::SuggestConfig(advice) => {
+                    self.shared_state.lock().await.suggestions = Some(advice);
+                    let _ = self.event_tx.send(MumbleEvent::SuggestConfig(advice));
                 }
                 MumbleMessage::Authenticate(_)
                 | MumbleMessage::Ping(_)
@@ -301,133 +423,30 @@ impl MumbleConnection {
             }
         }
 
-        self.spawn_connection_task(tls_stream).await?;
-
-        Ok(())
+        Ok(tls_stream)
     }
 
-    /// Manually trigger a reconnection attempt.
-    ///
-    /// Resets the internal state and re-establishes the connection.
-    pub async fn reconnect(&mut self) -> Result<(), MumbleError> {
-        #[cfg(feature = "audio")]
-        if let Some(task) = self.audio_task.take() {
-            task.abort();
-        }
-        // Abort existing tasks
-        if let Some(handle) = self.connection_task.take() {
-            handle.abort();
-        }
+    /// Finish the current session and wait until transport and media tasks stop.
+    pub async fn close(&mut self) -> Result<(), MumbleError> {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
         self.command_tx = None;
-
-        // Reset client state but preserve config
-        {
-            let mut state = self.shared_state.lock().await;
-            *state = ClientState::default();
+        if let Some(handle) = self.connection_task.as_mut() {
+            handle
+                .await
+                .map_err(|_| MumbleError::ConnectionLost("control task failed"))?;
         }
-
-        // Re-establish connection
-        self.connect().await
+        self.connection_task = None;
+        self.server_version = None;
+        self.udp_target = None;
+        Ok(())
     }
 
-    #[allow(dead_code)]
-    fn spawn_reconnect_task(&self) {
-        let shared_state = Arc::clone(&self.shared_state);
-        let event_tx = self.event_tx.clone();
-        let config = self.config.clone();
-
-        let mut rx = self.event_tx.subscribe();
-        let reconnect_interval = config.reconnect_interval;
-        let max_attempts = config.max_reconnect_attempts;
-
-        tokio::spawn(async move {
-            loop {
-                // Wait for a Disconnected event
-                match rx.recv().await {
-                    Ok(MumbleEvent::Disconnected { reason }) => {
-                        tracing::info!(reason, "client: disconnected, will attempt reconnection");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    _ => continue,
-                }
-
-                let mut attempt = 0u32;
-                loop {
-                    if let Some(max) = max_attempts {
-                        if attempt >= max {
-                            tracing::warn!(
-                                attempt,
-                                max,
-                                "client: max reconnection attempts reached"
-                            );
-                            let _ = event_tx.send(MumbleEvent::Disconnected {
-                                reason: "max reconnection attempts reached".to_string(),
-                            });
-                            return; // stop the reconnect task entirely
-                        }
-                    }
-
-                    attempt += 1;
-                    tracing::info!(attempt, "client: reconnection attempt");
-                    tokio::time::sleep(reconnect_interval).await;
-
-                    // Reset state
-                    {
-                        let mut state = shared_state.lock().await;
-                        *state = ClientState::default();
-                    }
-
-                    // Try to re-establish TCP + TLS
-                    let tcp_future = TcpStream::connect((config.host.as_str(), config.port));
-                    let tcp_stream = match timeout(config.connect_timeout, tcp_future).await {
-                        Ok(Ok(s)) => s,
-                        _ => {
-                            tracing::warn!(attempt, "client: reconnect TCP failed");
-                            continue;
-                        }
-                    };
-                    let _ = tcp_stream.set_nodelay(true);
-
-                    let connector = match create_tls_connector(config.accept_invalid_certs) {
-                        Ok(c) => c,
-                        Err(err) => {
-                            tracing::warn!(attempt, error=?err, "client: reconnect TLS setup failed");
-                            continue;
-                        }
-                    };
-
-                    let server_name_str = config.tls_server_name.as_deref().unwrap_or(&config.host);
-                    let server_name = match ServerName::try_from(server_name_str.to_string()) {
-                        Ok(n) => n,
-                        Err(_) => continue,
-                    };
-
-                    let mut tls_stream = match connector.connect(server_name, tcp_stream).await {
-                        Ok(s) => s,
-                        Err(err) => {
-                            tracing::warn!(attempt, error=?err, "client: reconnect TLS failed");
-                            continue;
-                        }
-                    };
-
-                    // Re-do handshake
-                    if send_version(&mut tls_stream).await.is_err() {
-                        continue;
-                    }
-                    if send_authenticate(&mut tls_stream, &config).await.is_err() {
-                        continue;
-                    }
-
-                    tracing::info!(attempt, "client: reconnected successfully");
-                    let _ = event_tx.send(MumbleEvent::Reconnected);
-                    break;
-                }
-            }
-        });
+    /// Finish the old session and attempt a new login. Subscribe again after retry.
+    pub async fn reconnect(&mut self) -> Result<(), MumbleError> {
+        self.close().await?;
+        self.connect().await
     }
 
     /// Return the connection configuration.
@@ -441,6 +460,14 @@ impl MumbleConnection {
         message: crate::messages::MumbleMessage,
     ) -> Result<(), MumbleError> {
         self.ensure_connected().await?;
+        if let Some(policy) = &self.shared_state.lock().await.server_config {
+            match &message {
+                MumbleMessage::TextMessage(tm) => policy.check_text(&tm.message),
+                MumbleMessage::UserState(us) => policy.check_user(us),
+                _ => Ok(()),
+            }
+            .map_err(|reason| MumbleError::Protocol(reason.into()))?;
+        }
         match message.kind().as_id() {
             21 => return Err(MumbleError::Protocol("CodecVersion is server-only".into())),
             1 if !self.shared_state.lock().await.opus_available() => {
@@ -449,7 +476,13 @@ impl MumbleConnection {
             _ => {}
         }
         if let Some(tx) = &self.command_tx {
-            tx.send(ConnectionCommand::Message(Box::new(message)))
+            let envelope = message
+                .encode()
+                .map_err(|e| MumbleError::Protocol(e.to_string()))?;
+            envelope
+                .validate_size()
+                .map_err(|e| MumbleError::Protocol(e.to_string()))?;
+            tx.send(ConnectionCommand::Message(envelope, None))
                 .await
                 .map_err(|_| MumbleError::ConnectionLost("failed to send command"))?;
             Ok(())
@@ -458,18 +491,88 @@ impl MumbleConnection {
         }
     }
 
-    /// Join a channel by sending a UserState message.
+    /// Request the effective mask; observe the PermissionQuery event for the result.
+    pub async fn query_permissions(&self, id: u32) -> Result<(), MumbleError> {
+        self.require_channel(id).await?;
+        self.send_message(permission_request(id)).await
+    }
+
+    /// Replace all persistent access tokens; an empty list clears them.
+    pub async fn replace_tokens(&self, tokens: Vec<String>) -> Result<(), MumbleError> {
+        self.send_message(MumbleMessage::Authenticate(Authenticate {
+            tokens,
+            ..Default::default()
+        }))
+        .await
+    }
+
+    /// Submit a join without waiting for a remote decision.
     pub async fn join_channel(&self, channel_id: u32) -> Result<(), MumbleError> {
-        let state = self.shared_state.lock().await;
-        let user_state = state.channels.lock().await.move_user_to_channel(
-            state
-                .session_id
-                .ok_or(MumbleError::Channel("not authenticated".to_string()))?,
-            channel_id,
-        );
-        drop(state);
-        self.send_message(crate::messages::MumbleMessage::UserState(user_state))
+        let id = self
+            .shared_state
+            .lock()
             .await
+            .session_id
+            .ok_or(MumbleError::Channel("not authenticated".into()))?;
+        self.move_user_to_channel(id, channel_id).await
+    }
+
+    /// Return a local submission error or an observation handle. No command
+    /// is queued when the current membership already satisfies the request.
+    pub async fn submit_join(&self, channel_id: u32) -> Result<PendingJoin, MumbleError> {
+        self.ensure_connected().await?;
+        self.require_channel(channel_id).await?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let state = self.shared_state.lock().await;
+        let session = state
+            .session_id
+            .ok_or(MumbleError::ConnectionLost("missing self"))?;
+        if state.user_channel(session) == Some(channel_id) {
+            let _ = tx.send(JoinOutcome::Observed);
+            return Ok(PendingJoin(rx));
+        }
+        drop(state);
+        let request = MumbleMessage::UserState(UserState {
+            session: Some(session),
+            channel_id: Some(channel_id),
+            ..Default::default()
+        });
+        let envelope = request
+            .encode()
+            .map_err(|e| MumbleError::Protocol(e.to_string()))?;
+        self.command_tx
+            .as_ref()
+            .ok_or(MumbleError::ConnectionLost("not connected"))?
+            .send(ConnectionCommand::Message(envelope, Some(tx)))
+            .await
+            .map_err(|_| MumbleError::ConnectionLost("connection task stopped"))?;
+        Ok(PendingJoin(rx))
+    }
+
+    async fn resolve_channel(state: &ClientState, name: &str) -> Result<u32, MumbleError> {
+        state
+            .channels
+            .lock()
+            .await
+            .find_by_name(name)
+            .map(|channel| channel.channel_id)
+            .ok_or_else(|| MumbleError::Channel(format!("channel '{name}' missing or ambiguous")))
+    }
+
+    async fn require_channel(&self, id: u32) -> Result<(), MumbleError> {
+        if self
+            .shared_state
+            .lock()
+            .await
+            .channels
+            .lock()
+            .await
+            .get(id)
+            .is_none()
+        {
+            return Err(MumbleError::Channel(format!("unknown channel {id}")));
+        }
+        Ok(())
     }
 
     /// Send a text message to a channel.
@@ -478,6 +581,7 @@ impl MumbleConnection {
         channel_id: u32,
         message: String,
     ) -> Result<(), MumbleError> {
+        self.require_channel(channel_id).await?;
         let state = self.shared_state.lock().await;
         let text_message = state
             .channels
@@ -554,6 +658,7 @@ impl MumbleConnection {
         session_id: u32,
         channel_id: u32,
     ) -> Result<(), MumbleError> {
+        self.require_channel(channel_id).await?;
         let user_state = UserState {
             session: Some(session_id),
             channel_id: Some(channel_id),
@@ -575,7 +680,18 @@ impl MumbleConnection {
 
     /// Current snapshot of the server-provided state.
     pub async fn state(&self) -> ClientState {
-        self.shared_state.lock().await.clone()
+        let guard = self.shared_state.lock().await;
+        let mut snapshot = guard.clone();
+        let channels = guard.channels.lock().await.clone();
+        snapshot.channels = Arc::new(Mutex::new(channels));
+        snapshot
+    }
+
+    /// Subscribe before copying state. Events may overlap the snapshot; after
+    /// `RecvError::Lagged` repeat this call, without replaying prior commands.
+    pub async fn snapshot_and_subscribe(&self) -> (ClientState, broadcast::Receiver<MumbleEvent>) {
+        let receiver = self.subscribe_events();
+        (self.state().await, receiver)
     }
 
     /// Last codec negotiation preferences announced by the server, if any.
@@ -661,6 +777,15 @@ impl MumbleConnection {
             return Err(MumbleError::Protocol("invalid Audio target or size".into()));
         }
         let proto = packet.clone().into_proto();
+        if self
+            .shared_state
+            .lock()
+            .await
+            .max_bandwidth
+            .is_some_and(|bps| (proto.encoded_len() + 5) * 8 > bps as usize)
+        {
+            return Err(MumbleError::Protocol("frame exceeds voice budget".into()));
+        }
         if !crate::audio::valid_audio(&proto, proto.encoded_len()) {
             return Err(MumbleError::Protocol("invalid Audio payload".into()));
         }
@@ -690,16 +815,7 @@ impl MumbleConnection {
     /// Join a channel by name by resolving the name to an ID.
     pub async fn join_channel_by_name(&self, channel_name: &str) -> Result<(), MumbleError> {
         let state = self.shared_state.lock().await;
-        let channel_id = state
-            .channels
-            .lock()
-            .await
-            .find_by_name(channel_name)
-            .ok_or(MumbleError::Channel(format!(
-                "channel '{}' not found",
-                channel_name
-            )))?
-            .channel_id;
+        let channel_id = Self::resolve_channel(&state, channel_name).await?;
         drop(state);
         self.join_channel(channel_id).await
     }
@@ -714,19 +830,10 @@ impl MumbleConnection {
         let session_id = state
             .get_user_session(user_name)
             .ok_or(MumbleError::Channel(format!(
-                "user '{}' not found",
+                "user '{}' missing or ambiguous",
                 user_name
             )))?;
-        let channel_id = state
-            .channels
-            .lock()
-            .await
-            .find_by_name(channel_name)
-            .ok_or(MumbleError::Channel(format!(
-                "channel '{}' not found",
-                channel_name
-            )))?
-            .channel_id;
+        let channel_id = Self::resolve_channel(&state, channel_name).await?;
         drop(state);
         self.move_user_to_channel(session_id, channel_id).await
     }
@@ -738,16 +845,7 @@ impl MumbleConnection {
         message: String,
     ) -> Result<(), MumbleError> {
         let state = self.shared_state.lock().await;
-        let channel_id = state
-            .channels
-            .lock()
-            .await
-            .find_by_name(channel_name)
-            .ok_or(MumbleError::Channel(format!(
-                "channel '{}' not found",
-                channel_name
-            )))?
-            .channel_id;
+        let channel_id = Self::resolve_channel(&state, channel_name).await?;
         drop(state);
         self.send_channel_message(channel_id, message).await
     }
@@ -762,7 +860,7 @@ impl MumbleConnection {
         let session_id = state
             .get_user_session(user_name)
             .ok_or(MumbleError::Channel(format!(
-                "user '{}' not found",
+                "user '{}' missing or ambiguous",
                 user_name
             )))?;
         drop(state);
@@ -775,7 +873,7 @@ impl MumbleConnection {
         let session_id = state
             .get_user_session(user_name)
             .ok_or(MumbleError::Channel(format!(
-                "user '{}' not found",
+                "user '{}' missing or ambiguous",
                 user_name
             )))?;
         drop(state);
@@ -788,7 +886,7 @@ impl MumbleConnection {
         let session_id = state
             .get_user_session(user_name)
             .ok_or(MumbleError::Channel(format!(
-                "user '{}' not found",
+                "user '{}' missing or ambiguous",
                 user_name
             )))?;
         drop(state);
@@ -801,7 +899,7 @@ impl MumbleConnection {
         let session_id = state
             .get_user_session(user_name)
             .ok_or(MumbleError::Channel(format!(
-                "user '{}' not found",
+                "user '{}' missing or ambiguous",
                 user_name
             )))?;
         drop(state);
@@ -814,7 +912,7 @@ impl MumbleConnection {
         let session_id = state
             .get_user_session(user_name)
             .ok_or(MumbleError::Channel(format!(
-                "user '{}' not found",
+                "user '{}' missing or ambiguous",
                 user_name
             )))?;
         drop(state);
@@ -853,42 +951,6 @@ impl MumbleConnection {
         #[cfg(feature = "audio")]
         if let Some(manager) = &playback {
             manager.clear().await;
-        }
-
-        #[cfg(feature = "audio")]
-        let mut audio_flush_handle: Option<JoinHandle<()>> = None;
-
-        #[cfg(feature = "audio")]
-        if let Some(manager) = playback.as_ref() {
-            let manager = Arc::clone(manager);
-            let mut flush_shutdown = shutdown_rx.clone();
-            let event_tx_clone = event_tx.clone();
-            audio_flush_handle = Some(tokio::spawn(async move {
-                let mut ticker = interval(Duration::from_millis(10));
-                loop {
-                    tokio::select! {
-                        _ = ticker.tick() => {
-                            let ready = manager.drain_ready(Instant::now()).await;
-                            for (session_id, chunk) in ready {
-                                let _ = event_tx_clone.send(MumbleEvent::AudioChunk { session_id, chunk });
-                            }
-                        }
-                        changed = flush_shutdown.changed() => {
-                            if changed.is_ok() && *flush_shutdown.borrow() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }));
-        }
-
-        #[cfg(feature = "audio")]
-        {
-            if let Some(handle) = self.audio_task.take() {
-                handle.abort();
-            }
-            self.audio_task = audio_flush_handle;
         }
 
         let handle = tokio::spawn(async move {
@@ -930,13 +992,6 @@ impl Drop for MumbleConnection {
     fn drop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
-        }
-        if let Some(handle) = self.connection_task.take() {
-            handle.abort();
-        }
-        #[cfg(feature = "audio")]
-        if let Some(handle) = self.audio_task.take() {
-            handle.abort();
         }
     }
 }
@@ -984,6 +1039,13 @@ impl ConnectionLoopExit {
     fn abnormal(reason: &'static str) -> Self {
         Self::Abnormal(reason)
     }
+}
+
+fn permission_request(id: u32) -> MumbleMessage {
+    MumbleMessage::PermissionQuery(crate::proto::mumble::PermissionQuery {
+        channel_id: Some(id),
+        ..Default::default()
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1070,8 +1132,26 @@ async fn connection_loop(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let deadline = tokio::time::sleep(pong_timeout);
     tokio::pin!(deadline);
+    #[cfg(feature = "audio")]
+    let mut flush = interval(Duration::from_millis(10));
+    let playout = async {
+        #[cfg(feature = "audio")]
+        if let Some(manager) = &playback {
+            loop {
+                flush.tick().await;
+                for (session_id, chunk) in manager.drain_ready(Instant::now()).await {
+                    let _ = event_tx.send(MumbleEvent::AudioChunk { session_id, chunk });
+                }
+            }
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::pin!(playout);
+    let mut joins = Joins::default();
+    let self_id = state.lock().await.session_id;
     let exit_reason = loop {
         tokio::select! {
+            _ = &mut playout => unreachable!(),
             _ = &mut deadline => break ConnectionLoopExit::abnormal("ping timeout"),
             _ = ticker.tick() => {
                 if send_ping_internal(&mut writer, &state).await.is_err() {
@@ -1104,9 +1184,16 @@ async fn connection_loop(
                             }
                         }
                     }
-                     Some(ConnectionCommand::Message(message)) => {
-                          if message.kind().as_id() == 1 && !state.lock().await.opus_available() {continue;}
-                          if let Err(err) = crate::messages::write_message(&mut writer, &message).await {
+                     Some(ConnectionCommand::Message(message,observer)) => {
+                          if message.kind==TcpMessageKind::UserState {
+                              if let Ok(request)=UserState::decode(message.payload.as_slice()) {
+                                  if request.session.is_none() || request.session==self_id {
+                                      if let Some(room)=request.channel_id {joins.sent(room,observer);}
+                                  }
+                              }
+                          }
+                          if message.kind.as_id() == 1 && !state.lock().await.opus_available() {continue;}
+                          if let Err(err) = message.write_to(&mut writer).await {
                                tracing::warn!("failed to send message: {err}");
                                break ConnectionLoopExit::abnormal("failed to send message");
                           }
@@ -1130,6 +1217,34 @@ async fn connection_loop(
                             guard.local_ping.tcp_packets=Some(guard.local_ping.tcp_packets.unwrap_or(0).saturating_add(1));
                             guard.session_id
                         };
+                        if envelope.kind==TcpMessageKind::UserRemove {
+                            if let Ok(removal)=UserRemove::decode(envelope.payload.as_slice()) {
+                                if Some(removal.session)==self_id {
+                                    let cause=if removal.ban==Some(true){"banned"}else if removal.actor.is_some(){"kicked"}else{"removed"};
+                                    let _=event_tx.send(MumbleEvent::UserRemove(removal));
+                                    break ConnectionLoopExit::abnormal(cause);
+                                }
+                            }
+                        }
+                        if envelope.kind==TcpMessageKind::PermissionQuery {
+                            if let Ok(query)=crate::proto::mumble::PermissionQuery::decode(envelope.payload.as_slice()) {
+                                let mut guard=state.lock().await;
+                                let mut refresh=std::collections::BTreeSet::new();
+                                if query.flush==Some(true){
+                                    refresh.extend(guard.channel_permissions.keys().copied());refresh.insert(0);
+                                    if let Some(room)=guard.session_id.and_then(|id|guard.user_channel(id)){refresh.insert(room);}
+                                    guard.channel_permissions.clear();guard.permissions=None;
+                                }
+                                if let (Some(id),Some(mask))=(query.channel_id,query.permissions){
+                                    guard.channel_permissions.insert(id,mask);refresh.remove(&id);
+                                    if id==0{guard.permissions=Some(mask.into());}
+                                }
+                                let _=event_tx.send(MumbleEvent::PermissionQuery(query));
+                                drop(guard);
+                                for id in refresh {if crate::messages::write_message(&mut writer,&permission_request(id)).await.is_err(){break;}}
+                                continue;
+                            }
+                        }
                         if envelope.kind==TcpMessageKind::Ping {
                             if let Ok(ping)=crate::proto::mumble::Ping::decode(envelope.payload.as_slice()) {
                                 let round_trip_ms=apply_latency_metrics(&mut *state.lock().await,&ping);
@@ -1144,7 +1259,8 @@ async fn connection_loop(
                             "client: envelope received"
                         );
                         if let Some(update) = handle_inbound_message(
-                            envelope.clone(),
+                            envelope,
+                            &mut joins,
                             &state,
                             &event_tx,
                             #[cfg(feature = "audio")] playback.as_ref(),
@@ -1194,29 +1310,35 @@ async fn connection_loop(
         }
     };
 
+    drop(joins);
+    drop(cmd_rx);
     reader_task.abort();
-    drop(udp_tunnel);
+    let _ = reader_task.await;
+    drop(writer);
+    if let Some(tunnel) = udp_tunnel {
+        tunnel.stop().await;
+    }
     #[cfg(feature = "audio")]
     if let Some(manager) = &playback {
         manager.clear().await;
     }
-
+    let reason = match exit_reason {
+        ConnectionLoopExit::Local => "local close",
+        ConnectionLoopExit::Abnormal(r) => r,
+    };
     {
         let mut guard = state.lock().await;
-        guard.is_connected = false;
-        guard.received_voice_route = None;
-        guard.udp_local = false;
-        guard.udp = None;
-        guard.udp_ready = false;
-        guard.last_ping_received_ms = None;
+        // Keep aggregate diagnostics but discard session identity, media and roster.
+        let received = guard.ping_received;
+        *guard = ClientState {
+            ping_received: received,
+            ..Default::default()
+        };
     }
     udp_ready.notify_waiters();
-
-    if let ConnectionLoopExit::Abnormal(reason) = exit_reason {
-        let _ = event_tx.send(MumbleEvent::Disconnected {
-            reason: reason.to_string(),
-        });
-    }
+    let _ = event_tx.send(MumbleEvent::Disconnected {
+        reason: reason.into(),
+    });
 }
 
 async fn send_ping_internal<W>(writer: &mut W, state: &Arc<Mutex<ClientState>>) -> Result<(), ()>
@@ -1246,6 +1368,7 @@ where
 
 async fn handle_inbound_message(
     envelope: MessageEnvelope,
+    joins: &mut Joins,
     state: &Arc<Mutex<ClientState>>,
     event_tx: &broadcast::Sender<MumbleEvent>,
     #[cfg(feature = "audio")] playback: Option<&Arc<AudioPlaybackManager>>,
@@ -1309,6 +1432,11 @@ async fn handle_inbound_message(
                     "client: received user state"
                 );
                 apply_user_state_update(&mut guard, &message);
+                if message.session.is_some() && message.session == conn_session {
+                    if let Some(room) = message.channel_id {
+                        joins.observed(room);
+                    }
+                }
                 if let Some(session) = message.session {
                     if message.channel_id.is_some() {
                         let current = guard.users.get(&session).map(|u| u.channel_id);
@@ -1368,7 +1496,10 @@ async fn handle_inbound_message(
             None
         }
         Ok(MumbleMessage::PermissionDenied(message)) => {
-            let _ = event_tx.send(MumbleEvent::PermissionDenied(message));
+            let _ = event_tx.send(MumbleEvent::PermissionDenied(message.clone()));
+            if let Some(session) = state.lock().await.session_id {
+                joins.denied(session, message);
+            }
             None
         }
         Ok(MumbleMessage::UdpTunnel(payload)) => {
@@ -1389,12 +1520,21 @@ async fn handle_inbound_message(
             }
             None
         }
+        Ok(MumbleMessage::SuggestConfig(advice)) => {
+            state.lock().await.suggestions = Some(advice);
+            let _ = event_tx.send(MumbleEvent::SuggestConfig(advice));
+            None
+        }
         Ok(MumbleMessage::ServerConfig(sc)) => {
             {
                 let mut guard = state.lock().await;
-                guard.server_config = Some(sc.clone());
+                guard.merge_policy(&sc);
             }
             let _ = event_tx.send(MumbleEvent::ServerConfig(sc));
+            None
+        }
+        Ok(MumbleMessage::Unknown(raw)) => {
+            let _ = event_tx.send(MumbleEvent::Unknown(raw));
             None
         }
         Ok(other) => {
@@ -1456,14 +1596,7 @@ async fn apply_channel_state_update(state: &Arc<Mutex<ClientState>>, message: &C
 }
 
 async fn apply_channel_remove_update(state: &Arc<Mutex<ClientState>>, message: &ChannelRemove) {
-    if message.channel_id == 0 {
-        return;
-    }
-    let channels = {
-        let guard = state.lock().await;
-        guard.channels.clone()
-    };
-    channels.lock().await.remove(message.channel_id);
+    state.lock().await.remove_channel(message.channel_id).await;
 }
 
 fn apply_user_state_update(state: &mut ClientState, message: &UserState) {
@@ -1583,27 +1716,65 @@ async fn handle_crypt_update(
     Ok(())
 }
 
-fn create_tls_connector(accept_invalid_certs: bool) -> Result<TlsConnector, MumbleError> {
-    if !accept_invalid_certs {
-        return Ok(create_verified_tls_connector(load_root_certificates()?));
-    }
-
-    let mut config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
-        .with_no_client_auth();
-    config.alpn_protocols.push(b"mumble".to_vec());
-
-    Ok(TlsConnector::from(Arc::new(config)))
+fn startup_timeout() -> MumbleError {
+    MumbleError::Timeout("connection deadline exceeded before ServerSync".into())
 }
 
-fn create_verified_tls_connector(root_certificates: rustls::RootCertStore) -> TlsConnector {
-    let mut config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_certificates)
-        .with_no_client_auth();
-    config.alpn_protocols.push(b"mumble".to_vec());
+// tokio-rustls wraps certificate failures and TLS alerts in io::Error.
+fn startup_io(err: io::Error) -> MumbleError {
+    match err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<rustls::Error>())
+    {
+        Some(tls) => MumbleError::Tls(tls.clone()),
+        None => MumbleError::Network(err),
+    }
+}
 
-    TlsConnector::from(Arc::new(config))
+fn create_tls_connector(cfg: &ConnectionConfig) -> Result<TlsConnector, MumbleError> {
+    let builder = rustls::ClientConfig::builder();
+    let builder = if cfg.accept_invalid_certs {
+        if cfg.client_identity.is_some() || cfg.trust_roots.is_some() {
+            return Err(MumbleError::InvalidConfig(
+                "custom trust and client identity require TLS verification".into(),
+            ));
+        }
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+    } else {
+        let roots = match &cfg.trust_roots {
+            None => load_root_certificates()?,
+            Some(roots) => {
+                if roots.is_empty() {
+                    return Err(MumbleError::InvalidConfig("empty TLS trust store".into()));
+                }
+                let mut store = rustls::RootCertStore::empty();
+                for root in roots {
+                    store
+                        .add(root.clone())
+                        .map_err(|_| MumbleError::InvalidConfig("invalid TLS trust root".into()))?;
+                }
+                store
+            }
+        };
+        builder.with_root_certificates(roots)
+    };
+    let mut config = match &cfg.client_identity {
+        None => builder.with_no_client_auth(),
+        Some((chain, key)) => {
+            if chain.is_empty() {
+                return Err(MumbleError::InvalidConfig(
+                    "empty TLS identity chain".into(),
+                ));
+            }
+            builder
+                .with_client_auth_cert(chain.clone(), key.clone_key())
+                .map_err(|_| MumbleError::InvalidConfig("invalid TLS client identity".into()))?
+        }
+    };
+    config.alpn_protocols.push(b"mumble".to_vec());
+    Ok(TlsConnector::from(Arc::new(config)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1724,10 +1895,7 @@ where
 {
     let envelope = MessageEnvelope::try_from_message(kind, message)
         .map_err(|e| MumbleError::Protocol(format!("encode {kind:?} failed: {e}")))?;
-    envelope
-        .write_to(writer)
-        .await
-        .map_err(MumbleError::Network)
+    envelope.write_to(writer).await.map_err(startup_io)
 }
 
 fn build_authenticate_message(config: &ConnectionConfig) -> Authenticate {
@@ -1861,7 +2029,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn secure_tls_connector_loads_roots_or_returns_an_explicit_error() {
-        match create_tls_connector(false) {
+        match create_tls_connector(&ConnectionConfig::default()) {
             Ok(_) => {}
             Err(MumbleError::InvalidConfig(message)) => {
                 assert!(message.contains("TLS root certificates"));
@@ -1874,8 +2042,12 @@ mod tests {
     #[tokio::test]
     async fn secure_tls_accepts_ca_signed_localhost_certificate() {
         let material = ca_signed_localhost_server();
-        let roots = root_store_from_certificates(vec![material.root]).expect("usable test CA");
-        let connector = create_verified_tls_connector(roots);
+        let connector = create_tls_connector(
+            &ConnectionConfig::builder("localhost")
+                .trust_roots(vec![material.root])
+                .build(),
+        )
+        .unwrap();
         let (address, server_task) =
             start_test_tls_server(material.server_chain, material.server_key).await;
         let server_name = ServerName::try_from("localhost".to_string()).expect("valid test name");
@@ -1897,9 +2069,12 @@ mod tests {
     #[tokio::test]
     async fn secure_tls_rejects_untrusted_self_signed_certificate() {
         let trusted_material = ca_signed_localhost_server();
-        let roots = root_store_from_certificates(vec![trusted_material.root])
-            .expect("usable unrelated test CA");
-        let connector = create_verified_tls_connector(roots);
+        let connector = create_tls_connector(
+            &ConnectionConfig::builder("localhost")
+                .trust_roots(vec![trusted_material.root])
+                .build(),
+        )
+        .unwrap();
         let (server_chain, server_key) = self_signed_localhost_server();
         let (address, server_task) = start_test_tls_server(server_chain, server_key).await;
         let server_name = ServerName::try_from("localhost".to_string()).expect("valid test name");
@@ -1933,8 +2108,12 @@ mod tests {
     #[tokio::test]
     async fn secure_tls_rejects_hostname_mismatch_for_ca_signed_certificate() {
         let material = ca_signed_localhost_server();
-        let roots = root_store_from_certificates(vec![material.root]).expect("usable test CA");
-        let connector = create_verified_tls_connector(roots);
+        let connector = create_tls_connector(
+            &ConnectionConfig::builder("localhost")
+                .trust_roots(vec![material.root])
+                .build(),
+        )
+        .unwrap();
         let (address, server_task) =
             start_test_tls_server(material.server_chain, material.server_key).await;
         let server_name =
@@ -1962,8 +2141,40 @@ mod tests {
     }
 
     #[test]
+    fn invalid_trust_or_identity_never_falls_back() {
+        let builder = ConnectionConfig::builder("localhost");
+        let invalid = CertificateDer::from(vec![1, 2, 3]);
+        for cfg in [
+            builder.clone().trust_roots(vec![]).build(),
+            builder.clone().trust_roots(vec![invalid.clone()]).build(),
+            builder
+                .clone()
+                .trust_roots(vec![invalid.clone()])
+                .accept_invalid_certs(true)
+                .build(),
+            builder
+                .client_identity(
+                    vec![invalid],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(vec![1].into()),
+                )
+                .accept_invalid_certs(true)
+                .build(),
+        ] {
+            assert!(matches!(
+                create_tls_connector(&cfg),
+                Err(MumbleError::InvalidConfig(_))
+            ));
+        }
+    }
+
+    #[test]
     fn insecure_tls_connector_can_be_constructed_after_explicit_opt_in() {
-        create_tls_connector(true).expect("insecure TLS connector");
+        create_tls_connector(
+            &ConnectionConfig::builder("localhost")
+                .accept_invalid_certs(true)
+                .build(),
+        )
+        .expect("insecure TLS connector");
     }
 
     #[test]
@@ -2020,6 +2231,7 @@ mod tests {
         let udp_notify = tokio::sync::Notify::new();
         let update = handle_inbound_message(
             envelope,
+            &mut Joins::default(),
             &state,
             &event_tx,
             #[cfg(feature = "audio")]

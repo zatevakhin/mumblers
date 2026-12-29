@@ -1096,7 +1096,52 @@ async fn blocked(sender: &MumbleConnection, listener: &MumbleConnection, n: u64)
 async fn normal_audience_changes() {
     use mumblers::proto::mumble::UserState;
     for udp in [false, true] {
-        let (a, b, _, _) = connect_pair_custom(udp, udp).await;
+        // This scenario explicitly exercises administrative mute and deaf.
+        let (port, _) = start_server_with_config(ServerConfig {
+            default_channel: "Lobby".into(),
+            channels: vec![ChannelConfig {
+                name: "Lobby".into(),
+                parent: None,
+                position: None,
+                description: None,
+                noenter: None,
+                silent: None,
+                max_users: None,
+            }],
+            permissions: vec![mumblers::server::PermissionRule {
+                channel: "Lobby".into(),
+                allow: 16,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await;
+        let mut a = MumbleConnection::new(
+            ConnectionConfig::builder("127.0.0.1")
+                .port(port)
+                .username("alice")
+                .enable_udp(udp)
+                .accept_invalid_certs(true)
+                .build(),
+        );
+        let mut b = MumbleConnection::new(
+            ConnectionConfig::builder("127.0.0.1")
+                .port(port)
+                .username("bob")
+                .enable_udp(udp)
+                .accept_invalid_certs(true)
+                .build(),
+        );
+        a.connect().await.unwrap();
+        b.connect().await.unwrap();
+        if udp {
+            a.wait_for_udp_ready(Some(Duration::from_secs(2)))
+                .await
+                .unwrap();
+            b.wait_for_udp_ready(Some(Duration::from_secs(2)))
+                .await
+                .unwrap();
+        }
         deliver(&b, &a, 1).await;
         deliver(&a, &b, 2).await;
         for (i, change) in [

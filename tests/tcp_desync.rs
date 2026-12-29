@@ -41,6 +41,8 @@ async fn tcp_reader_does_not_desync_on_partial_preamble() {
             let _ = mumblers::messages::read_envelope(&mut tls).await.unwrap();
         }
 
+        let future = MessageEnvelope::new(TcpMessageKind::Unknown(61000), vec![0, 255, 42]);
+        future.write_to(&mut tls).await.unwrap();
         // Complete handshake.
         let version = Version {
             version_v1: Some(0x105ff),
@@ -49,6 +51,11 @@ async fn tcp_reader_does_not_desync_on_partial_preamble() {
         let env = MessageEnvelope::try_from_message(TcpMessageKind::Version, &version).unwrap();
         env.write_to(&mut tls).await.unwrap();
 
+        for m in common::minimal_roster(1) {
+            mumblers::messages::write_message(&mut tls, &m)
+                .await
+                .unwrap();
+        }
         let sync = ServerSync {
             session: Some(1),
             ..Default::default()
@@ -56,14 +63,15 @@ async fn tcp_reader_does_not_desync_on_partial_preamble() {
         let env = MessageEnvelope::try_from_message(TcpMessageKind::ServerSync, &sync).unwrap();
         env.write_to(&mut tls).await.unwrap();
 
+        future.write_to(&mut tls).await.unwrap();
         // Send a post-handshake message with a deliberately fragmented preamble.
         let msg = TextMessage {
             actor: Some(1),
-            message: "hello".to_string(),
+            message: "x".repeat(128 * 1024),
             ..Default::default()
         };
         let env = MessageEnvelope::try_from_message(TcpMessageKind::TextMessage, &msg).unwrap();
-        let bytes = env.to_bytes();
+        let bytes = env.to_bytes().unwrap();
 
         // First half: partial preamble.
         tls.write_all(&bytes[..3]).await.unwrap();
@@ -73,7 +81,9 @@ async fn tcp_reader_does_not_desync_on_partial_preamble() {
         let _ = send_rest_rx.await;
 
         // Second half: remainder of preamble + payload.
-        tls.write_all(&bytes[3..]).await.unwrap();
+        for part in bytes[3..].chunks(8191) {
+            tls.write_all(part).await.unwrap();
+        }
 
         tls.flush().await.unwrap();
         // Drain client writes until the receiver finishes.
@@ -107,19 +117,68 @@ async fn tcp_reader_does_not_desync_on_partial_preamble() {
 
     let _ = send_rest_tx.send(());
 
-    // Drain until we see the TextMessage.
-    for _ in 0..8 {
-        if let Ok(MumbleEvent::TextMessage(text)) = events.try_recv() {
-            assert_eq!(text.message, "hello".to_string());
-            return;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut synced = false;
+        let mut future = false;
+        loop {
+            match events.recv().await.unwrap() {
+                MumbleEvent::ServerSync(_) => synced = true,
+                MumbleEvent::Unknown(raw) => {
+                    assert!(synced && !future);
+                    assert_eq!(raw.kind.as_id(), 61000);
+                    assert_eq!(raw.payload, [0, 255, 42]);
+                    future = true;
+                }
+                MumbleEvent::TextMessage(text) => {
+                    assert!(future);
+                    assert_eq!(text.message.len(), 128 * 1024);
+                    break;
+                }
+                MumbleEvent::Disconnected { .. } => panic!("stream lost"),
+                _ => {}
+            }
         }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .unwrap();
+}
 
-    // Fall back to an async recv if scheduling lagged.
-    let event = events.recv().await.unwrap();
-    match event {
-        MumbleEvent::TextMessage(text) => assert_eq!(text.message, "hello".to_string()),
-        other => panic!("expected TextMessage, got {other:?}"),
+mod common;
+#[tokio::test]
+async fn server_consumes_large_future_and_ignores_notices() {
+    let (port, _) = common::start_server().await;
+    let mut c = MumbleConnection::new(
+        ConnectionConfig::builder("127.0.0.1")
+            .port(port)
+            .accept_invalid_certs(true)
+            .build(),
+    );
+    c.connect().await.unwrap();
+    let id = c.state().await.session_id;
+    let mut rx = c.subscribe_events();
+    let raw = |kind, size| {
+        MumbleMessage::Unknown(MessageEnvelope::new(
+            TcpMessageKind::from_id(kind),
+            vec![0; size],
+        ))
+    };
+    assert!(c.send_message(raw(61000, 0x800000)).await.is_err());
+    c.send_message(raw(61000, 128 * 1024 + 64)).await.unwrap();
+    for kind in [4, 5, 12, 16, 24, 25] {
+        c.send_message(raw(kind, 0)).await.unwrap();
     }
+    c.send_message(MumbleMessage::Ping(Ping {
+        timestamp: Some(321),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    common::wait_for_event(
+        &mut rx,
+        std::time::Duration::from_secs(2),
+        |e| matches!(e,MumbleEvent::Ping{message,..} if message.timestamp==Some(321)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(id, c.state().await.session_id);
 }

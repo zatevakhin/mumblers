@@ -187,3 +187,108 @@ async fn authenticated_port_change_preserves_live_state() {
         }
     }
 }
+#[tokio::test]
+async fn per_user_udp_quota() {
+    let (port, _) = start_server().await;
+    let mut a = MumbleConnection::new(
+        ConnectionConfig::builder("127.0.0.1")
+            .port(port)
+            .username("quota")
+            .accept_invalid_certs(true)
+            .enable_udp(false)
+            .build(),
+    );
+    a.connect().await.unwrap();
+    let params = a.state().await.udp.unwrap();
+    let mut crypt = CryptStateOcb2::new();
+    crypt.set_key(&params.key, &params.client_nonce, &params.server_nonce);
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sock.connect(("127.0.0.1", port)).await.unwrap();
+    for n in 1..=200 {
+        echo(&sock, &mut crypt, n).await;
+    }
+    let mut ping = vec![1];
+    Ping {
+        timestamp: 201,
+        ..Default::default()
+    }
+    .encode(&mut ping)
+    .unwrap();
+    sock.send(&crypt.encrypt(&ping).unwrap()).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), sock.recv(&mut [0; 1024]))
+            .await
+            .is_err()
+    );
+    let _other = common::voice_peer(port, "unrelated").await;
+    let mut events = a.subscribe_events();
+    a.send_ping().await.unwrap();
+    common::wait_for_event(&mut events, Duration::from_secs(1), |e| {
+        matches!(
+            e,
+            MumbleEvent::Ping {
+                round_trip_ms: Some(_),
+                ..
+            }
+        )
+    })
+    .await
+    .unwrap();
+    sleep(Duration::from_secs(1)).await;
+    echo(&sock, &mut crypt, 202).await;
+}
+#[tokio::test]
+async fn shared_voice_budget_across_routes() {
+    use mumblers::{AudioHeader, VoicePacket};
+    let (port, _) = common::start_server_with_config(mumblers::server::ServerConfig {
+        max_bandwidth: Some(1200),
+        ..Default::default()
+    })
+    .await;
+    let a = common::voice_peer(port, "Alice").await;
+    let b = common::voice_peer(port, "Bob").await;
+    let c = common::voice_peer(port, "Carol").await;
+    let mut events = c.subscribe_events();
+    let p = VoicePacket {
+        header: AudioHeader::Target(0),
+        frame_number: 0,
+        opus_data: vec![0; 100],
+        sender_session: None,
+        positional_data: None,
+        volume_adjustment: None,
+        is_terminator: false,
+    };
+    for (i, sender, tunnel, allowed) in [
+        (0, &a, false, true),
+        (1, &a, true, false),
+        (2, &b, true, true),
+        (3, &b, false, false),
+        (4, &a, true, true),
+    ] {
+        if i == 4 {
+            sleep(Duration::from_secs(1)).await;
+        }
+        let mut voice = p.clone();
+        voice.frame_number = i;
+        if tunnel {
+            let mut raw = vec![0];
+            voice.into_proto().encode(&mut raw).unwrap();
+            sender
+                .send_message(MumbleMessage::UdpTunnel(raw))
+                .await
+                .unwrap();
+        } else {
+            sender.send_audio(voice).await.unwrap();
+        }
+        assert_eq!(
+            common::wait_for_event(
+                &mut events,
+                Duration::from_millis(200),
+                |e| matches!(e,MumbleEvent::UdpAudio(q) if q.frame_number==i)
+            )
+            .await
+            .is_some(),
+            allowed
+        );
+    }
+}

@@ -124,6 +124,8 @@ async fn fixture(host: &str) -> (MumbleConnection, Peer, UdpSocket, CryptSetup) 
                 ..Default::default()
             }),
             MumbleMessage::CryptSetup(setup.clone()),
+            common::minimal_roster(7)[0].clone(),
+            common::minimal_roster(7)[1].clone(),
             MumbleMessage::ServerSync(ServerSync {
                 session: Some(7),
                 ..Default::default()

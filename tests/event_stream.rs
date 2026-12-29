@@ -73,18 +73,6 @@ impl MockMumbleServer {
                             .unwrap();
                             envelope.write_to(&mut writer).await.unwrap();
 
-                             // Write server sync
-                             let server_sync = ServerSync {
-                                 session: Some(1),
-                                 ..Default::default()
-                             };
-                             let envelope = MessageEnvelope::try_from_message(
-                                 TcpMessageKind::ServerSync,
-                                 &server_sync,
-                             )
-                             .unwrap();
-                             envelope.write_to(&mut writer).await.unwrap();
-
                              // Send simulated channel state
                              let channel_state = ChannelState {
                                  channel_id: Some(0),
@@ -108,6 +96,18 @@ impl MockMumbleServer {
                              let envelope = MessageEnvelope::try_from_message(
                                  TcpMessageKind::UserState,
                                  &user_state,
+                             )
+                             .unwrap();
+                             envelope.write_to(&mut writer).await.unwrap();
+
+                             // Write server sync
+                             let server_sync = ServerSync {
+                                 session: Some(1),
+                                 ..Default::default()
+                             };
+                             let envelope = MessageEnvelope::try_from_message(
+                                 TcpMessageKind::ServerSync,
+                                 &server_sync,
                              )
                              .unwrap();
                              envelope.write_to(&mut writer).await.unwrap();
@@ -230,6 +230,7 @@ async fn start_server_that_closes_after_handshake() -> MockMumbleServer {
                             .await
                             .unwrap();
 
+                        for m in common::minimal_roster(1){mumblers::messages::write_message(&mut writer,&m).await.unwrap();}
                         let server_sync = ServerSync {
                             session: Some(1),
                             ..Default::default()
@@ -392,6 +393,9 @@ async fn opus_selection_changes() {
             .await
             .unwrap();
         }
+        for m in common::minimal_roster(1) {
+            write_message(&mut io, &m).await.unwrap();
+        }
         write_message(
             &mut io,
             &MumbleMessage::ServerSync(ServerSync {
@@ -469,13 +473,6 @@ async fn test_event_stream_channel_user_text() {
         .unwrap();
     assert!(matches!(event, MumbleEvent::Version(_)));
 
-    // Receive ServerSync event
-    let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(event, MumbleEvent::ServerSync(_)));
-
     // Receive ChannelState event
     let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
         .await
@@ -500,6 +497,13 @@ async fn test_event_stream_channel_user_text() {
     } else {
         panic!("Expected MumbleEvent::UserState, got {:?}", event);
     }
+
+    // Receive ServerSync event
+    let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(event, MumbleEvent::ServerSync(_)));
 
     // Receive TextMessage event
     let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
@@ -622,8 +626,8 @@ async fn test_move_user_to_channel() {
         }
     }
 
-    // Move user to channel 2 - just test that it doesn't error
-    connection.move_user_to_channel(1, 2).await.unwrap();
+    assert!(connection.move_user_to_channel(1, 2).await.is_err());
+    connection.move_user_to_channel(1, 0).await.unwrap();
 }
 
 #[tokio::test]
@@ -695,6 +699,8 @@ async fn test_server_close_emits_disconnected_and_clears_state() {
     .expect("disconnected event");
 
     assert!(!disconnected.is_empty());
+    assert!(connection.state().await.users.is_empty());
+    assert!(connection.state().await.session_id.is_none());
     let state = connection.state().await;
     assert!(!state.is_connected);
     assert!(state.udp.is_none());
@@ -811,4 +817,515 @@ async fn test_reconnect_config_is_explicitly_unsupported() {
         connection.connect().await,
         Err(MumbleError::Unimplemented("automatic reconnect"))
     ));
+}
+
+mod common;
+#[tokio::test]
+async fn incomplete_roster_never_connects() {
+    for skip in 0..3 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut c = MumbleConnection::new(
+            ConnectionConfig::builder("127.0.0.1")
+                .port(listener.local_addr().unwrap().port())
+                .accept_invalid_certs(true)
+                .build(),
+        );
+        let mut events = c.subscribe_events();
+        let peer = tokio::spawn(async move {
+            let mut io = TlsAcceptor::from(common::make_tls())
+                .accept(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                mumblers::messages::read_envelope(&mut io).await.unwrap();
+            }
+            for (i, m) in [
+                MumbleMessage::ChannelState(ChannelState {
+                    channel_id: Some(0),
+                    name: Some("Root".into()),
+                    ..Default::default()
+                }),
+                MumbleMessage::UserState(UserState {
+                    session: Some(1),
+                    channel_id: Some(1),
+                    ..Default::default()
+                }),
+                MumbleMessage::ChannelState(ChannelState {
+                    channel_id: Some(1),
+                    parent: Some(0),
+                    ..Default::default()
+                }),
+                MumbleMessage::ServerSync(ServerSync {
+                    session: Some(1),
+                    ..Default::default()
+                }),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if i != skip {
+                    mumblers::messages::write_message(&mut io, &m)
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        assert!(matches!(c.connect().await, Err(MumbleError::Protocol(_))));
+        assert!(!c.state().await.is_connected);
+        while let Ok(ev) = events.try_recv() {
+            assert!(!matches!(ev, MumbleEvent::ServerSync(_)));
+        }
+        peer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn lag_resume_has_a_detached_roster_and_live_tail() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut c = MumbleConnection::new(
+        ConnectionConfig::builder("127.0.0.1")
+            .port(listener.local_addr().unwrap().port())
+            .accept_invalid_certs(true)
+            .build(),
+    );
+    let (start, started) = tokio::sync::oneshot::channel();
+    let (finish, finished) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        use mumblers::messages::{read_envelope, write_message};
+        let mut io = TlsAcceptor::from(common::make_tls())
+            .accept(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            read_envelope(&mut io).await.unwrap();
+        }
+        for msg in common::minimal_roster(1).into_iter().chain([
+            MumbleMessage::ChannelState(ChannelState {
+                channel_id: Some(1),
+                parent: Some(0),
+                name: Some("before".into()),
+                ..Default::default()
+            }),
+            MumbleMessage::UserState(UserState {
+                session: Some(2),
+                name: Some("Bob".into()),
+                ..Default::default()
+            }),
+            MumbleMessage::ServerSync(ServerSync {
+                session: Some(1),
+                ..Default::default()
+            }),
+        ]) {
+            write_message(&mut io, &msg).await.unwrap();
+        }
+        started.await.unwrap();
+        for msg in [
+            MumbleMessage::UserState(UserState {
+                session: Some(2),
+                channel_id: Some(1),
+                ..Default::default()
+            }),
+            MumbleMessage::ChannelState(ChannelState {
+                channel_id: Some(1),
+                name: Some("after".into()),
+                ..Default::default()
+            }),
+            MumbleMessage::UserRemove(mumblers::proto::mumble::UserRemove {
+                session: 2,
+                ..Default::default()
+            }),
+        ] {
+            write_message(&mut io, &msg).await.unwrap();
+        }
+        for i in 0..300 {
+            write_message(
+                &mut io,
+                &MumbleMessage::TextMessage(TextMessage {
+                    message: i.to_string(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            if i % 32 == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        finished.await.unwrap();
+        write_message(
+            &mut io,
+            &MumbleMessage::UserState(UserState {
+                session: Some(1),
+                channel_id: Some(1),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        use tokio::io::AsyncWriteExt;
+        io.shutdown().await.unwrap();
+    });
+    c.connect().await.unwrap();
+    let (before, mut slow) = c.snapshot_and_subscribe().await;
+    let mut fast = c.subscribe_events();
+    start.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut removed = false;
+        loop {
+            match fast.recv().await.unwrap() {
+                MumbleEvent::UserRemove(r) => removed = r.session == 2,
+                MumbleEvent::TextMessage(t) if t.message == "299" => break,
+                _ => {}
+            }
+        }
+        assert!(removed);
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        slow.recv().await,
+        Err(broadcast::error::RecvError::Lagged(_))
+    ));
+    let (now, mut tail) = c.snapshot_and_subscribe().await;
+    assert!(!now.users.contains_key(&2));
+    assert!(before.users.contains_key(&2));
+    assert!(before
+        .channels
+        .lock()
+        .await
+        .find_by_name("before")
+        .is_some());
+    assert!(now.channels.lock().await.find_by_name("after").is_some());
+    finish.send(()).unwrap();
+    common::wait_for_event(
+        &mut tail,
+        Duration::from_secs(1),
+        |e| matches!(e,MumbleEvent::UserState(u) if u.channel_id==Some(1)),
+    )
+    .await
+    .unwrap();
+    common::wait_for_event(&mut tail, Duration::from_secs(1), |e| {
+        matches!(e, MumbleEvent::Disconnected { .. })
+    })
+    .await
+    .unwrap();
+    assert!(!c.state().await.is_connected);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn submission_is_not_an_acknowledgement() {
+    use mumblers::{
+        messages::{read_envelope, write_message},
+        proto::mumble::PermissionDenied,
+        JoinOutcome,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut c = MumbleConnection::new(
+        ConnectionConfig::builder("127.0.0.1")
+            .port(listener.local_addr().unwrap().port())
+            .accept_invalid_certs(true)
+            .build(),
+    );
+    let denial = PermissionDenied {
+        session: Some(1),
+        channel_id: Some(1),
+        permission: Some(4),
+        reason: Some("closed".into()),
+        name: Some("room".into()),
+        r#type: Some(812),
+    };
+    let expected = denial.clone();
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let mut io = TlsAcceptor::from(common::make_tls())
+            .accept(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            read_envelope(&mut io).await.unwrap();
+        }
+        for msg in common::minimal_roster(1).into_iter().chain([
+            MumbleMessage::ChannelState(ChannelState {
+                channel_id: Some(1),
+                parent: Some(0),
+                ..Default::default()
+            }),
+            MumbleMessage::ServerSync(ServerSync {
+                session: Some(1),
+                ..Default::default()
+            }),
+        ]) {
+            write_message(&mut io, &msg).await.unwrap();
+        }
+        let mut pause = Some(paused);
+        for n in 0..5 {
+            loop {
+                if let MumbleMessage::UserState(u) =
+                    MumbleMessage::try_from(read_envelope(&mut io).await.unwrap()).unwrap()
+                {
+                    assert_eq!(u.channel_id, Some(if n == 4 { 0 } else { 1 }));
+                    break;
+                }
+            }
+            match n {
+                0 | 2 => write_message(&mut io, &MumbleMessage::PermissionDenied(denial.clone()))
+                    .await
+                    .unwrap(),
+                3 => {
+                    pause.take().unwrap().await.unwrap();
+                    write_message(
+                        &mut io,
+                        &MumbleMessage::UserState(UserState {
+                            session: Some(1),
+                            channel_id: Some(1),
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                }
+                _ => {}
+            }
+        }
+    });
+    c.connect().await.unwrap();
+    let mut events = c.subscribe_events();
+    let wait = Duration::from_secs(2);
+    assert!(c.submit_join(999).await.is_err());
+    assert_eq!(
+        c.submit_join(0).await.unwrap().wait(wait).await,
+        JoinOutcome::Observed
+    );
+    assert_eq!(
+        c.submit_join(1).await.unwrap().wait(wait).await,
+        JoinOutcome::Refused(expected.clone())
+    );
+    common::wait_for_event(
+        &mut events,
+        wait,
+        |e| matches!(e,MumbleEvent::PermissionDenied(p) if p==&expected),
+    )
+    .await
+    .unwrap();
+    let a = c.submit_join(1).await.unwrap();
+    let b = c.submit_join(1).await.unwrap();
+    assert_eq!(a.wait(wait).await, JoinOutcome::Indeterminate);
+    assert_eq!(b.wait(wait).await, JoinOutcome::Indeterminate);
+    let pending = c.submit_join(1).await.unwrap();
+    assert_eq!(c.state().await.user_channel(1), Some(0));
+    assert_eq!(
+        pending.wait(Duration::from_millis(60)).await,
+        JoinOutcome::Indeterminate
+    );
+    resume.send(()).unwrap();
+    common::wait_for_event(
+        &mut events,
+        wait,
+        |e| matches!(e,MumbleEvent::UserState(u) if u.channel_id==Some(1)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(c.state().await.user_channel(1), Some(1));
+    assert_eq!(
+        c.submit_join(0).await.unwrap().wait(wait).await,
+        JoinOutcome::Indeterminate
+    );
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn observed_join_and_server_refusal() {
+    use mumblers::{
+        server::{ChannelConfig, ServerConfig},
+        JoinOutcome,
+    };
+    let cfg = ServerConfig {
+        channels: ["Open", "Blocked"]
+            .map(|name| ChannelConfig {
+                name: name.into(),
+                parent: None,
+                noenter: Some(name == "Blocked"),
+                max_users: None,
+                silent: None,
+                position: None,
+                description: None,
+            })
+            .into(),
+        ..Default::default()
+    };
+    let (port, _) = common::start_server_with_config(cfg).await;
+    let alice = common::voice_peer(port, "Alice").await;
+    let limit = Duration::from_secs(2);
+    assert_eq!(
+        alice.submit_join(1).await.unwrap().wait(limit).await,
+        JoinOutcome::Observed
+    );
+    assert!(
+        matches!(alice.submit_join(2).await.unwrap().wait(limit).await,JoinOutcome::Refused(d) if d.channel_id==Some(2)&&d.permission==Some(4))
+    );
+    let state = alice.state().await;
+    assert_eq!(state.user_channel(state.session_id.unwrap()), Some(1));
+    let mut events = alice.subscribe_events();
+    alice
+        .send_private_message(u32::MAX, "unknown recipient".into())
+        .await
+        .expect("local submission only");
+    common::wait_for_event(&mut events, limit, |e| {
+        matches!(e, MumbleEvent::PermissionDenied(_))
+    })
+    .await
+    .expect("denial remains independent of submission");
+}
+#[tokio::test]
+async fn reused_session_after_self_removal() {
+    use mumblers::{
+        messages::{read_envelope, write_message},
+        proto::mumble::UserRemove,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut c = MumbleConnection::new(
+        ConnectionConfig::builder("127.0.0.1")
+            .port(listener.local_addr().unwrap().port())
+            .accept_invalid_certs(true)
+            .build(),
+    );
+    let peer = tokio::spawn(async move {
+        for i in 0..3 {
+            let mut io = TlsAcceptor::from(common::make_tls())
+                .accept(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                read_envelope(&mut io).await.unwrap();
+            }
+            write_message(
+                &mut io,
+                &MumbleMessage::Version(Version {
+                    release: Some(format!("fixture{i}")),
+                    version_v1: Some(0x105ff),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            for m in common::minimal_roster(7) {
+                write_message(&mut io, &m).await.unwrap();
+            }
+            if i == 0 {
+                write_message(
+                    &mut io,
+                    &MumbleMessage::UserState(UserState {
+                        session: Some(99),
+                        name: Some("old".into()),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap();
+            }
+            write_message(
+                &mut io,
+                &MumbleMessage::ServerSync(ServerSync {
+                    session: Some(7),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            if i < 2 {
+                write_message(
+                    &mut io,
+                    &MumbleMessage::UserRemove(UserRemove {
+                        session: 7,
+                        actor: Some(99),
+                        ban: Some(i == 1),
+                        reason: Some("removed".into()),
+                    }),
+                )
+                .await
+                .unwrap();
+            }
+            while read_envelope(&mut io).await.is_ok() {}
+        }
+    });
+    let mut events = c.subscribe_events();
+    #[cfg(feature = "audio")]
+    let old = c.audio_playback().unwrap();
+    c.connect().await.unwrap();
+    for i in 0..2 {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while c.state().await.is_connected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("self removal did not end session");
+        assert!(c.state().await.users.is_empty());
+        assert!(c.send_ping().await.is_err());
+        let limit = Duration::from_secs(2);
+        common::wait_for_event(&mut events,limit,|e|matches!(e,MumbleEvent::UserRemove(r) if r.actor==Some(99)&&r.session==7&&r.ban==Some(i==1)&&r.reason.as_deref()==Some("removed"))).await.unwrap();
+        common::wait_for_event(&mut events,limit,|e|matches!(e,MumbleEvent::Disconnected{reason} if reason==if i==0{"kicked"}else{"banned"})).await.unwrap();
+        c.reconnect().await.unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Err(broadcast::error::RecvError::Closed)
+        ));
+        events = c.subscribe_events();
+        #[cfg(feature = "audio")]
+        assert!(!Arc::ptr_eq(&old, &c.audio_playback().unwrap()));
+        assert_eq!(
+            c.server_version().unwrap().release.as_deref(),
+            Some(if i == 0 { "fixture1" } else { "fixture2" })
+        );
+    }
+    assert_eq!(c.state().await.users.len(), 1);
+    c.close().await.unwrap();
+    assert!(
+        matches!(events.recv().await.unwrap(),MumbleEvent::Disconnected{reason} if reason=="local close")
+    );
+    c.close().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), peer)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn local_close_is_final_before_failed_retry() {
+    let server = mumblers::server::MumbleServer::new(
+        mumblers::server::ServerConfig {
+            bind_port: 0,
+            udp_bind_port: 0,
+            ..Default::default()
+        },
+        common::make_tls(),
+    )
+    .serve()
+    .await
+    .unwrap();
+    let port = server.local_addr().port();
+    let mut a = common::voice_peer(port, "Alice").await;
+    let b = common::voice_peer(port, "Bob").await;
+    let mut events = b.subscribe_events();
+    let id = a.state().await.session_id.unwrap();
+    a.close().await.unwrap();
+    assert!(a.state().await.users.is_empty());
+    assert!(a.server_version().is_none());
+    common::wait_for_event(
+        &mut events,
+        Duration::from_secs(2),
+        |e| matches!(e,MumbleEvent::UserRemove(r) if r.session==id),
+    )
+    .await
+    .unwrap();
+    server.shutdown();
+    common::wait_for_event(&mut events, Duration::from_secs(2), |e| {
+        matches!(e, MumbleEvent::Disconnected { .. })
+    })
+    .await
+    .unwrap();
+    assert!(a.reconnect().await.is_err());
+    assert!(a.state().await.session_id.is_none());
+    assert!(a.server_version().is_none());
 }
