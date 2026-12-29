@@ -3,6 +3,7 @@ use mumblers::{ConnectionConfig, MumbleConnection};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = ConnectionConfig::new("127.0.0.1");
+    // Local self-signed servers require this explicit development-only opt-in.
     config.accept_invalid_certs = true;
     if let Ok(username) = std::env::var("MUMBLE_USERNAME") {
         config.username = username;

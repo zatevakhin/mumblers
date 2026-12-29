@@ -1075,7 +1075,7 @@ mod udp_resync_tests {
         state.register_conn(session, tx).await;
 
         let crypt = UdpCrypt {
-            key: [1u8; 16],
+            key: rand::random(),
             server_nonce: [2u8; 16],
             client_nonce: [3u8; 16],
         };

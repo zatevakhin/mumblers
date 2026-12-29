@@ -20,21 +20,20 @@ pub fn make_tls() -> Arc<rustls::ServerConfig> {
     )
 }
 
-/// Start a server with the default config on a random port.
+/// Start a server with the default config on an OS-assigned port.
 /// Returns `(port, join_handle)`.
 pub async fn start_server() -> (u16, tokio::task::JoinHandle<()>) {
     start_server_with_config(ServerConfig::default()).await
 }
 
-/// Start a server with the given config on a random port.
-/// Overrides `bind_port` and `udp_bind_port` with the chosen port.
+/// Start a server with the given config on one OS-assigned TCP and UDP port.
 pub async fn start_server_with_config(mut cfg: ServerConfig) -> (u16, tokio::task::JoinHandle<()>) {
-    let port = 20000 + (rand::random::<u16>() % 30000);
-    cfg.bind_port = port;
-    cfg.udp_bind_port = port;
+    cfg.bind_port = 0;
+    cfg.udp_bind_port = 0;
     let tls = make_tls();
     let server = MumbleServer::new(cfg, tls);
     let shutdown = server.serve().await.expect("server serve");
+    let port = shutdown.local_addr().port();
     // Return a JoinHandle that keeps the shutdown handle alive until aborted
     let handle = tokio::spawn(async move {
         let _shutdown = shutdown;

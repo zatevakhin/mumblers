@@ -1,0 +1,209 @@
+name: Crates.io release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the checked package to crates.io after verification
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-tag:
+    name: release / verify-tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify tag matches package version
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${GITHUB_REF_TYPE}" = tag
+          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "mumblers") | .version')"
+          test "${version}" = "0.2.7"
+          test "${GITHUB_REF_NAME}" = "v${version}"
+      - name: Verify publishing environment requires approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/environments/crates-io-release" |
+            jq --exit-status 'any(.protection_rules[]; .type == "required_reviewers" and (.reviewers | length > 0))'
+
+  release-format:
+    name: release / format
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  release-clippy:
+    name: release / clippy
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: swatinem/rust-cache@v2
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install --yes libopus-dev pkg-config cmake
+      - name: Lint all features and targets
+        run: cargo clippy --locked --all-features --all-targets -- -D warnings
+
+  release-no-default-features:
+    name: release / no-default-features
+    needs: [release-format, release-clippy]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - name: Check without default features
+        run: cargo check --locked --no-default-features --lib --examples
+
+  release-test-default:
+    name: release / test-default
+    needs: release-no-default-features
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - name: Test default features
+        run: cargo test --locked
+
+  release-test-all-features:
+    name: release / test-all-features
+    needs: release-test-default
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install --yes libopus-dev pkg-config cmake
+      - name: Test all features and targets
+        run: cargo test --locked --all-features --all-targets
+
+  release-docs:
+    name: release / docs
+    needs: release-test-all-features
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install --yes libopus-dev pkg-config cmake
+      - name: Build documentation with warnings denied
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
+
+  release-package:
+    name: release / package
+    needs: release-docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install --yes libopus-dev pkg-config cmake
+      - name: List package contents
+        run: cargo package --locked --list
+      - name: Verify package
+        run: cargo package --locked
+
+  release-publish-dry-run:
+    name: release / publish-dry-run
+    needs: release-package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - name: Dry-run publish
+        run: cargo publish --dry-run --locked
+
+  release-nix-format:
+    name: release / nix-format
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@main
+      - name: Check formatting
+        run: nix run nixpkgs#alejandra -- --check .
+
+  release-nix-check:
+    name: release / nix-check
+    needs: release-nix-format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+        with:
+          use-flakehub: false
+          use-gha-cache: true
+      - name: Check flake
+        run: nix flake check
+
+  release-nix-build:
+    name: release / nix-build
+    needs: release-nix-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+        with:
+          use-flakehub: false
+          use-gha-cache: true
+      - name: Build mumblersd
+        run: nix build .#mumblersd
+
+  release-ready:
+    name: release / ready
+    needs: [release-publish-dry-run, release-nix-build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm release verification
+        run: echo "Release verification completed; publishing remains gated."
+
+  publish:
+    name: release / publish
+    needs: release-ready
+    if: ${{ inputs.publish == true }}
+    runs-on: ubuntu-latest
+    environment: crates-io-release
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - name: Verify tag matches package version
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${GITHUB_REF_TYPE}" = tag
+          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "mumblers") | .version')"
+          test "${GITHUB_REF_NAME}" = "v${version}"
+      - name: Publish package
+        run: cargo publish --locked

@@ -14,9 +14,8 @@ use mumblers::{ConnectionConfig, MumbleConnection};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = ConnectionConfig::builder("127.0.0.1")
+    let config = ConnectionConfig::builder("mumble.example")
         .username("rust-bot")
-        .accept_invalid_certs(true)
         .build();
 
     let mut connection = MumbleConnection::new(config);
@@ -27,6 +26,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+### TLS
+
+Client connections verify TLS certificates and hostnames by default: native builds use OS trust
+roots and `wasm32` builds use Web PKI roots. For an explicitly trusted development server with a
+self-signed certificate only, opt in with
+`.accept_invalid_certs(true)`. This disables certificate and hostname verification and must not
+be used for public or untrusted servers.
 
 ### Minimal Server
 
@@ -130,17 +137,25 @@ Example flake-based NixOS config:
 
 ## Examples
 
+The `connect` example is a local self-signed development stub with a fixed loopback host and no
+command-line arguments:
+
 ```bash
-cargo run --example connect -- --host 127.0.0.1
+cargo run --example connect
 ```
 
-Audio features are behind the `audio` feature flag:
+For a normal server, use the secure-by-default client configuration shown above. Audio features
+are behind the `audio` feature flag:
 
 ```bash
 cargo run --features audio --example record -- --host 127.0.0.1 --timeout 10
 
 cargo run --features audio --example playback -- --host 127.0.0.1 --file audio.wav
 ```
+
+## Releases
+
+The manual release process is documented in [RELEASE.md](RELEASE.md).
 
 ## License
 

@@ -298,10 +298,12 @@ async fn server_rejects_empty_username_when_anonymous_disabled() {
 
 #[tokio::test]
 async fn server_rejects_wrong_password() {
+    let password = format!("{:x}", rand::random::<u128>());
+    let rejected = format!("{:x}", rand::random::<u128>());
     common::init_tracing();
 
     let cfg = ServerConfig {
-        password: Some("secret123".to_string()),
+        password: Some(password),
         ..Default::default()
     };
     let (port, _handle) = start_server_with_config(cfg).await;
@@ -311,7 +313,7 @@ async fn server_rejects_wrong_password() {
     let cfg_a = ConnectionConfig::builder("127.0.0.1")
         .port(port)
         .username("alice")
-        .password("wrongpass")
+        .password(rejected)
         .accept_invalid_certs(true)
         .build();
     let mut client = MumbleConnection::new(cfg_a);
@@ -321,10 +323,11 @@ async fn server_rejects_wrong_password() {
 
 #[tokio::test]
 async fn server_accepts_correct_password() {
+    let password = format!("{:x}", rand::random::<u128>());
     common::init_tracing();
 
     let cfg = ServerConfig {
-        password: Some("secret123".to_string()),
+        password: Some(password.clone()),
         ..Default::default()
     };
     let (port, _handle) = start_server_with_config(cfg).await;
@@ -333,7 +336,7 @@ async fn server_accepts_correct_password() {
     let cfg_a = ConnectionConfig::builder("127.0.0.1")
         .port(port)
         .username("alice")
-        .password("secret123")
+        .password(password)
         .accept_invalid_certs(true)
         .build();
     let mut client = MumbleConnection::new(cfg_a);

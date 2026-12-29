@@ -19,8 +19,8 @@ struct Args {
     #[arg(short = 'u', long, default_value = "channel-jumper")]
     username: String,
 
-    /// Accept invalid/self-signed TLS certificates
-    #[arg(long, default_value_t = true)]
+    /// Accept invalid/self-signed TLS certificates for development only
+    #[arg(long, default_value_t = false)]
     insecure: bool,
 
     /// Seconds to wait between jumps
