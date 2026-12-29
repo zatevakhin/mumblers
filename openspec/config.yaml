@@ -1,0 +1,33 @@
+schema: spec-driven
+
+context: |
+  mumblers is an async Rust library for the Mumble client and server roles. The crate
+  also provides the mumblersd server binary and optional Opus audio support. The current
+  planning goal is a functioning, interoperable client and server library; agent
+  integration, desktop UI, and publication are outside this planning scope.
+
+  For the protocol baseline, use mumble-voip/mumble network-protocol docs at
+  445b97d26f64ef16ec36d3f298397d4eb1cc8e3b, both vendored protobuf schemas, and official
+  v1.5.939 client/server source at dfbac8d3d9c967003e74b4ffc5610f7d45e8f666 where the
+  docs are silent. Distinguish documented behavior, reference behavior, and proposed
+  compatibility choices. Code and existing assertions are evidence, not the contract.
+
+  Existing CI/release test commands are `cargo test --locked` and
+  `cargo test --locked --all-features --all-targets`. Use the project Nix devShell
+  where applicable. Name fixture prerequisites and distinguish local Rust tests
+  from independent-peer acceptance. Do not treat a skipped or unrun test as evidence.
+
+rules:
+  proposal:
+    - Include a Non-goals section after What Changes.
+    - In Impact, identify affected public Rust APIs, wire interfaces, and external fixtures.
+  specs:
+    - Describe observable library results, errors, state or events, and peer-visible messages, not internal implementation.
+    - Use SHALL requirements and measurable WHEN/THEN scenarios, with direction, versions and field presence where relevant.
+    - Cover working behavior as well as gaps in initial specs; link requirements and explained exclusions to coverage IDs.
+  design:
+    - Cite exact upstream revisions and source paths or symbols; separate observed behavior, prior decisions, and proposed choices.
+    - Put audio recovery evidence and independent decoded-media acceptance before everyday and remaining protocol work.
+  tasks:
+    - List remaining work in audio, everyday protocol, then remaining protocol order.
+    - Map each task to requirement or scenario IDs and name existing or planned test locations and asserted outcomes.

@@ -6,7 +6,7 @@ use std::time::Instant;
 use std::time::{Duration, SystemTime};
 
 use prost::Message;
-use rand::{rngs::OsRng, RngCore};
+
 use tokio::io::AsyncWrite;
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
@@ -23,7 +23,6 @@ use tokio_rustls::{client::TlsStream, TlsConnector};
 #[cfg(feature = "audio")]
 use crate::audio::AudioPlaybackManager;
 use crate::audio::VoicePacket;
-use crate::crypto::ocb2::CryptStateOcb2;
 use crate::error::MumbleError;
 use crate::messages::{
     read_envelope, MessageDecodeError, MessageEnvelope, MumbleMessage, TcpFrameDecoder,
@@ -33,6 +32,7 @@ use crate::proto::mumble::{
     reject::RejectType, Authenticate, ChannelRemove, ChannelState, CodecVersion, CryptSetup,
     PermissionDenied, TextMessage, UserRemove, UserState, Version,
 };
+use crate::state::VoiceRoute;
 use crate::state::{ClientState, UdpState};
 use crate::udp::UdpTunnel;
 
@@ -45,10 +45,8 @@ enum ConnectionCommand {
 #[derive(Clone, Debug)]
 enum CryptUpdate {
     Full(UdpState),
-    Resync {
-        server_nonce: [u8; 16],
-        client_nonce: [u8; 16],
-    },
+    Request,
+    Resync([u8; 16]),
 }
 
 #[derive(Clone, Copy)]
@@ -66,9 +64,11 @@ pub enum MumbleEvent {
         message: crate::proto::mumble::Ping,
         round_trip_ms: Option<f64>,
     },
-    /// Encrypted UDP ping event emitted by the tunnel keepalive loop.
+    /// Outbound path changed after a current echo or missed probes.
+    VoiceRouteChanged(VoiceRoute),
+    /// A current authenticated echo, not a speech acknowledgment.
     UdpPing(crate::proto::mumble_udp::Ping),
-    /// Decrypted UDP audio frame delivered by the voice tunnel.
+    /// Attributed voice received via either TLS or UDP.
     UdpAudio(crate::audio::VoicePacket),
     #[cfg(feature = "audio")]
     /// Jitter-buffered PCM chunk ready for playback.
@@ -78,6 +78,8 @@ pub enum MumbleEvent {
     },
     /// Codec negotiation message indicating server preferences.
     CodecVersion(CodecVersion),
+    /// Server setup or directional recovery. Failed authenticated reception must
+    /// be stale for five seconds; empty requests are rate limited to one per five seconds.
     CryptSetup(CryptSetup),
     ChannelState(ChannelState),
     ChannelRemove(ChannelRemove),
@@ -142,6 +144,13 @@ impl MumbleConnection {
 
     /// Establish a TLS connection to the configured server and read the initial Version message.
     pub async fn connect(&mut self) -> Result<(), MumbleError> {
+        if self.config.ping_interval.is_zero()
+            || self.config.pong_timeout <= self.config.ping_interval
+        {
+            return Err(MumbleError::InvalidConfig(
+                "Ping interval must be positive and shorter than pong timeout".into(),
+            ));
+        }
         if self.config.username.trim().is_empty() {
             return Err(MumbleError::InvalidConfig(
                 "username may not be empty".into(),
@@ -179,9 +188,9 @@ impl MumbleConnection {
         let connector = create_tls_connector(self.config.accept_invalid_certs)?;
         let mut tls_stream = connector.connect(server_name, tcp_stream).await?;
 
+        self.server_version = None;
         send_version(&mut tls_stream).await?;
         send_authenticate(&mut tls_stream, &self.config).await?;
-        send_codec_version(&mut tls_stream).await?;
 
         loop {
             let envelope =
@@ -208,10 +217,16 @@ impl MumbleConnection {
             match message {
                 MumbleMessage::Version(version) => {
                     let _ = self.event_tx.send(MumbleEvent::Version(version.clone()));
+                    if !crate::messages::modern(&version) {
+                        return Err(MumbleError::Protocol(
+                            "unsupported Mumble profile: need 1.5+".into(),
+                        ));
+                    }
                     self.server_version = Some(version);
                 }
                 MumbleMessage::ServerSync(sync) => {
                     let mut state = self.shared_state.lock().await;
+                    state.modern = self.server_version.is_some();
                     state.is_connected = true;
                     state.session_id = sync.session;
                     state.max_bandwidth = sync.max_bandwidth;
@@ -219,41 +234,12 @@ impl MumbleConnection {
                     state.permissions = sync.permissions;
                     drop(state);
                     let _ = self.event_tx.send(MumbleEvent::ServerSync(sync.clone()));
-                    if self.config.enable_udp {
-                        initiate_udp_handshake(&mut tls_stream, &self.shared_state).await?;
-                    }
                     break;
                 }
                 MumbleMessage::CryptSetup(setup) => {
-                    let params = match (
-                        setup.key.as_ref(),
-                        setup.client_nonce.as_ref(),
-                        setup.server_nonce.as_ref(),
-                    ) {
-                        (Some(key), Some(client), Some(server))
-                            if key.len() == 16 && client.len() == 16 && server.len() == 16 =>
-                        {
-                            let mut state = self.shared_state.lock().await;
-                            let params = UdpState {
-                                key: key.clone().try_into().unwrap(),
-                                client_nonce: client.clone().try_into().unwrap(),
-                                server_nonce: server.clone().try_into().unwrap(),
-                            };
-                            state.udp = Some(params);
-                            state.udp_ready = false;
-                            drop(state);
-                            self.udp_ready.notify_waiters();
-                            Some(())
-                        }
-                        _ => {
-                            tracing::warn!("received malformed CryptSetup message");
-                            None
-                        }
-                    };
-                    let _ = self.event_tx.send(MumbleEvent::CryptSetup(setup.clone()));
-                    if params.is_some() && self.config.enable_udp {
-                        tracing::debug!("CryptSetup received (UDP enablement pending)");
-                    }
+                    let mut state = self.shared_state.lock().await;
+                    update_udp_state_with_cryptsetup(&mut state, &setup);
+                    let _ = self.event_tx.send(MumbleEvent::CryptSetup(setup));
                 }
                 MumbleMessage::CodecVersion(codec) => {
                     {
@@ -324,6 +310,10 @@ impl MumbleConnection {
     ///
     /// Resets the internal state and re-establishes the connection.
     pub async fn reconnect(&mut self) -> Result<(), MumbleError> {
+        #[cfg(feature = "audio")]
+        if let Some(task) = self.audio_task.take() {
+            task.abort();
+        }
         // Abort existing tasks
         if let Some(handle) = self.connection_task.take() {
             handle.abort();
@@ -451,6 +441,13 @@ impl MumbleConnection {
         message: crate::messages::MumbleMessage,
     ) -> Result<(), MumbleError> {
         self.ensure_connected().await?;
+        match message.kind().as_id() {
+            21 => return Err(MumbleError::Protocol("CodecVersion is server-only".into())),
+            1 if !self.shared_state.lock().await.opus_available() => {
+                return Err(MumbleError::Protocol("modern Opus not negotiated".into()))
+            }
+            _ => {}
+        }
         if let Some(tx) = &self.command_tx {
             tx.send(ConnectionCommand::Message(Box::new(message)))
                 .await
@@ -597,7 +594,9 @@ impl MumbleConnection {
         self.shared_state.lock().await.udp.clone()
     }
 
-    /// Block until the UDP tunnel is ready (or timeout elapses).
+    /// Wait for a protected echo of the latest one-second UDP probe.
+    /// Local startup, tunneled replies and received speech are not proof.
+    /// Three missed probes invalidate reachability without stopping probes.
     pub async fn wait_for_udp_ready(&self, timeout: Option<Duration>) -> Result<(), MumbleError> {
         if !self.config.enable_udp {
             return Err(MumbleError::InvalidConfig(
@@ -645,21 +644,34 @@ impl MumbleConnection {
         Ok(())
     }
 
-    /// Enqueue an Opus frame for delivery over the UDP tunnel.
-    pub async fn send_audio(&self, packet: VoicePacket) -> Result<(), MumbleError> {
-        if !self.config.enable_udp {
-            return Err(MumbleError::InvalidConfig(
-                "UDP support disabled in connection config".into(),
-            ));
-        }
+    /// Queue a current Opus frame, not a delivery acknowledgment. TLS type 1
+    /// is used until a matching UDP echo and after three consecutive missed
+    /// one-second probes (within four seconds). A fresh echo restores UDP.
+    /// Reconnection remains caller-controlled.
+    pub async fn send_audio(&self, mut packet: VoicePacket) -> Result<(), MumbleError> {
         self.ensure_connected().await?;
-        if !self.shared_state.lock().await.udp_ready {
-            return Err(MumbleError::ConnectionLost("UDP tunnel not ready"));
+        if !self.shared_state.lock().await.opus_available() {
+            return Err(MumbleError::Protocol("modern Opus not negotiated".into()));
+        }
+        packet.sender_session = None;
+        packet.volume_adjustment = None;
+        if !matches!(packet.header, crate::audio::AudioHeader::Target(0..=31))
+            || packet.opus_data.len() > crate::audio::MAX_AUDIO_PROTO
+        {
+            return Err(MumbleError::Protocol("invalid Audio target or size".into()));
+        }
+        let proto = packet.clone().into_proto();
+        if !crate::audio::valid_audio(&proto, proto.encoded_len()) {
+            return Err(MumbleError::Protocol("invalid Audio payload".into()));
         }
         if let Some(tx) = &self.command_tx {
-            tx.send(ConnectionCommand::Audio(packet))
-                .await
-                .map_err(|_| MumbleError::ConnectionLost("connection task stopped"))?;
+            timeout(
+                Duration::from_millis(100),
+                tx.send(ConnectionCommand::Audio(packet)),
+            )
+            .await
+            .map_err(|_| MumbleError::Timeout("voice submission queue full".into()))?
+            .map_err(|_| MumbleError::ConnectionLost("connection task stopped"))?;
         } else {
             return Err(MumbleError::ConnectionLost("not connected"));
         }
@@ -668,13 +680,7 @@ impl MumbleConnection {
 
     /// Handle an inbound ping response from the server.
     pub async fn handle_pong(&self, ping: crate::proto::mumble::Ping) {
-        let round_trip = ping
-            .timestamp
-            .map(|ts| current_millis().saturating_sub(ts) as f64);
-        let mut state = self.shared_state.lock().await;
-        state.ping_received += 1;
-        apply_latency_metrics(&mut state, &ping);
-        drop(state);
+        let round_trip = apply_latency_metrics(&mut *self.shared_state.lock().await, &ping);
         let _ = self.event_tx.send(MumbleEvent::Ping {
             message: ping,
             round_trip_ms: round_trip,
@@ -819,7 +825,8 @@ impl MumbleConnection {
         &mut self,
         stream: TlsStream<TcpStream>,
     ) -> Result<(), MumbleError> {
-        const DEFAULT_INTERVAL: Duration = Duration::from_secs(10);
+        let interval_duration = self.config.ping_interval;
+        let pong_timeout = self.config.pong_timeout;
         const UDP_RESYNC_INTERVAL: Duration = Duration::from_secs(5);
 
         if let Some(tx) = self.shutdown_tx.take() {
@@ -842,11 +849,11 @@ impl MumbleConnection {
         };
 
         #[cfg(feature = "audio")]
-        let playback = if self.config.enable_udp {
-            self.audio_playback.clone()
-        } else {
-            None
-        };
+        let playback = self.audio_playback.clone();
+        #[cfg(feature = "audio")]
+        if let Some(manager) = &playback {
+            manager.clear().await;
+        }
 
         #[cfg(feature = "audio")]
         let mut audio_flush_handle: Option<JoinHandle<()>> = None;
@@ -873,10 +880,6 @@ impl MumbleConnection {
                         }
                     }
                 }
-                let remaining = manager.drain_all().await;
-                for (session_id, chunk) in remaining {
-                    let _ = event_tx_clone.send(MumbleEvent::AudioChunk { session_id, chunk });
-                }
             }));
         }
 
@@ -894,7 +897,8 @@ impl MumbleConnection {
                 shared_state,
                 event_tx,
                 udp_options,
-                DEFAULT_INTERVAL,
+                interval_duration,
+                pong_timeout,
                 shutdown_rx,
                 cmd_rx,
                 resync_rx,
@@ -944,27 +948,32 @@ fn current_millis() -> u64 {
         .as_millis() as u64
 }
 
-fn apply_latency_metrics(state: &mut ClientState, ping: &crate::proto::mumble::Ping) {
+fn apply_latency_metrics(
+    state: &mut ClientState,
+    ping: &crate::proto::mumble::Ping,
+) -> Option<f64> {
+    let token = ping.timestamp?;
+    let index = state
+        .pending_pings
+        .iter()
+        .position(|(id, _)| *id == token)?;
+    let (_, sent) = state.pending_pings.remove(index)?;
+    let ms = sent.elapsed().as_secs_f64() * 1000.;
+    let mut stats = crate::state::Latency {
+        samples: state.ping_received,
+        mean_ms: state.ping_average_ms,
+        variance_ms2: state.ping_variance_ms2,
+    };
+    stats.observe(ms);
+    state.ping_received = stats.samples;
+    state.ping_average_ms = stats.mean_ms;
+    state.ping_variance_ms2 = stats.variance_ms2;
+    state.local_ping.tcp_ping_avg = Some(stats.mean_ms as f32);
+    state.local_ping.tcp_ping_var = Some(stats.variance_ms2 as f32);
     state.last_ping_received_ms = Some(current_millis() as u128);
-    if let Some(send_ts) = ping.timestamp {
-        let now = current_millis();
-        if now > send_ts {
-            let rtt = (now - send_ts) as f64;
-            let count = state.ping_received as f64;
-            let avg = if count > 0.0 {
-                ((state.ping_average_ms * (count - 1.0)) + rtt) / count
-            } else {
-                rtt
-            };
-            state.ping_average_ms = avg;
-        }
-    }
+    state.peer_ping = Some(*ping);
+    Some(ms)
 }
-
-#[cfg(not(test))]
-const PING_TIMEOUT: Duration = Duration::from_secs(60);
-#[cfg(test)]
-const PING_TIMEOUT: Duration = Duration::from_millis(50);
 
 enum ConnectionLoopExit {
     Local,
@@ -984,6 +993,7 @@ async fn connection_loop(
     event_tx: broadcast::Sender<MumbleEvent>,
     udp_options: UdpOptions,
     interval_duration: Duration,
+    pong_timeout: Duration,
     mut shutdown: watch::Receiver<bool>,
     mut cmd_rx: mpsc::Receiver<ConnectionCommand>,
     mut resync_rx: mpsc::Receiver<()>,
@@ -1020,7 +1030,6 @@ async fn connection_loop(
     });
 
     let mut udp_tunnel: Option<UdpTunnel> = None;
-    let mut tcp_tunnel_crypt: Option<CryptStateOcb2> = None;
 
     if udp_options.enable {
         if udp_options.target.is_none() {
@@ -1032,6 +1041,8 @@ async fn connection_loop(
         };
         if let (Some(params), Some(target)) = (initial_params, udp_options.target) {
             match UdpTunnel::start(
+                udp_ready.clone(),
+                state.clone(),
                 target,
                 Arc::new(params),
                 event_tx.clone(),
@@ -1046,7 +1057,7 @@ async fn connection_loop(
                     tracing::info!("UDP tunnel established");
                     udp_tunnel = Some(tunnel);
                     let mut guard = state.lock().await;
-                    guard.udp_ready = true;
+                    guard.udp_local = true;
                     drop(guard);
                     udp_ready.notify_waiters();
                 }
@@ -1056,18 +1067,13 @@ async fn connection_loop(
     }
 
     let mut ticker = interval(interval_duration);
-    let mut last_inbound_ping = Instant::now();
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let deadline = tokio::time::sleep(pong_timeout);
+    tokio::pin!(deadline);
     let exit_reason = loop {
         tokio::select! {
+            _ = &mut deadline => break ConnectionLoopExit::abnormal("ping timeout"),
             _ = ticker.tick() => {
-                let elapsed = last_inbound_ping.elapsed();
-                if elapsed > PING_TIMEOUT {
-                    tracing::warn!(
-                        elapsed_ms = elapsed.as_millis(),
-                        "client: ping timeout, disconnecting"
-                    );
-                    break ConnectionLoopExit::abnormal("ping timeout");
-                }
                 if send_ping_internal(&mut writer, &state).await.is_err() {
                     break ConnectionLoopExit::abnormal("failed to send ping");
                 }
@@ -1079,16 +1085,27 @@ async fn connection_loop(
                             break ConnectionLoopExit::abnormal("failed to send ping");
                         }
                     }
-                     Some(ConnectionCommand::Audio(packet)) => {
-                          if let Some(tunnel) = udp_tunnel.as_ref() {
-                              if let Err(err) = tunnel.send_audio(packet).await {
-                                  tracing::warn!("failed to send UDP audio: {err}");
-                              }
-                          } else {
-                              tracing::debug!("discarding audio frame: UDP tunnel not yet established");
-                          }
-                      }
+                    Some(ConnectionCommand::Audio(packet)) => {
+                        let route=state.lock().await.voice_route();
+                        match (route,udp_tunnel.as_ref()) {
+                            (None,_) => continue,
+                            (Some(VoiceRoute::Udp),Some(tunnel)) => {
+                                if tunnel.send_audio(packet).await.is_err() {
+                                    break ConnectionLoopExit::abnormal("UDP task stopped");
+                                }
+                            }
+                            _ => {
+                                let mut raw=vec![0];
+                                raw.extend(packet.into_proto().encode_to_vec());
+                                let msg=MumbleMessage::UdpTunnel(raw);
+                                if !matches!(timeout(Duration::from_secs(2),crate::messages::write_message(&mut writer,&msg)).await,Ok(Ok(()))) {
+                                    break ConnectionLoopExit::abnormal("voice tunnel write failed");
+                                }
+                            }
+                        }
+                    }
                      Some(ConnectionCommand::Message(message)) => {
+                          if message.kind().as_id() == 1 && !state.lock().await.opus_available() {continue;}
                           if let Err(err) = crate::messages::write_message(&mut writer, &message).await {
                                tracing::warn!("failed to send message: {err}");
                                break ConnectionLoopExit::abnormal("failed to send message");
@@ -1108,13 +1125,19 @@ async fn connection_loop(
             inbound = inbound_rx.recv() => {
                 match inbound {
                     Some(Ok(envelope)) => {
-                        if envelope.kind == TcpMessageKind::Ping {
-                            last_inbound_ping = Instant::now();
-                        }
-                        let conn_session = {
-                            let guard = state.lock().await;
+                        let conn_session={
+                            let mut guard=state.lock().await;
+                            guard.local_ping.tcp_packets=Some(guard.local_ping.tcp_packets.unwrap_or(0).saturating_add(1));
                             guard.session_id
                         };
+                        if envelope.kind==TcpMessageKind::Ping {
+                            if let Ok(ping)=crate::proto::mumble::Ping::decode(envelope.payload.as_slice()) {
+                                let round_trip_ms=apply_latency_metrics(&mut *state.lock().await,&ping);
+                                if round_trip_ms.is_some(){deadline.as_mut().reset(tokio::time::Instant::now()+pong_timeout);}
+                                let _=event_tx.send(MumbleEvent::Ping{message:ping,round_trip_ms});
+                                continue;
+                            }
+                        }
                         tracing::info!(
                             conn_session,
                             kind = ?envelope.kind,
@@ -1124,7 +1147,7 @@ async fn connection_loop(
                             envelope.clone(),
                             &state,
                             &event_tx,
-                            &mut tcp_tunnel_crypt,
+                            #[cfg(feature = "audio")] playback.as_ref(),
                             &udp_ready,
                         )
                         .await
@@ -1135,7 +1158,6 @@ async fn connection_loop(
                                  &event_tx,
                                 &udp_options,
                                 &mut udp_tunnel,
-                                &mut tcp_tunnel_crypt,
                                 &udp_ready,
                                 &mut writer,
                                 &resync_tx,
@@ -1173,10 +1195,17 @@ async fn connection_loop(
     };
 
     reader_task.abort();
+    drop(udp_tunnel);
+    #[cfg(feature = "audio")]
+    if let Some(manager) = &playback {
+        manager.clear().await;
+    }
 
     {
         let mut guard = state.lock().await;
         guard.is_connected = false;
+        guard.received_voice_route = None;
+        guard.udp_local = false;
         guard.udp = None;
         guard.udp_ready = false;
         guard.last_ping_received_ms = None;
@@ -1195,13 +1224,16 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut guard = state.lock().await;
+    let token = rand::random::<u64>();
     let ping = crate::proto::mumble::Ping {
-        timestamp: Some(current_millis()),
-        tcp_packets: Some(guard.ping_sent as u32),
-        tcp_ping_avg: Some(guard.ping_average_ms as f32),
-        ..Default::default()
+        timestamp: Some(token),
+        ..guard.local_ping
     };
-    guard.ping_sent += 1;
+    if guard.pending_pings.len() >= 64 {
+        guard.pending_pings.pop_front();
+    }
+    guard.pending_pings.push_back((token, Instant::now()));
+    guard.ping_sent = guard.ping_sent.saturating_add(1);
     drop(guard);
 
     let message = MumbleMessage::Ping(ping);
@@ -1216,7 +1248,7 @@ async fn handle_inbound_message(
     envelope: MessageEnvelope,
     state: &Arc<Mutex<ClientState>>,
     event_tx: &broadcast::Sender<MumbleEvent>,
-    tcp_tunnel_crypt: &mut Option<CryptStateOcb2>,
+    #[cfg(feature = "audio")] playback: Option<&Arc<AudioPlaybackManager>>,
     udp_ready: &tokio::sync::Notify,
 ) -> Option<CryptUpdate> {
     match MumbleMessage::try_from(envelope.clone()) {
@@ -1237,21 +1269,6 @@ async fn handle_inbound_message(
                 guard.codec_version = Some(message);
             }
             let _ = event_tx.send(MumbleEvent::CodecVersion(message));
-            None
-        }
-        Ok(MumbleMessage::Ping(ping)) => {
-            let round_trip = ping
-                .timestamp
-                .map(|ts| current_millis().saturating_sub(ts) as f64);
-            {
-                let mut guard = state.lock().await;
-                guard.ping_received += 1;
-                apply_latency_metrics(&mut guard, &ping);
-            }
-            let _ = event_tx.send(MumbleEvent::Ping {
-                message: ping,
-                round_trip_ms: round_trip,
-            });
             None
         }
         Ok(MumbleMessage::ServerSync(sync)) => {
@@ -1339,6 +1356,10 @@ async fn handle_inbound_message(
                 let mut guard = state.lock().await;
                 apply_user_remove_update(&mut guard, &message);
             }
+            #[cfg(feature = "audio")]
+            if let Some(manager) = playback {
+                manager.remove(message.session).await;
+            }
             let _ = event_tx.send(MumbleEvent::UserRemove(message));
             None
         }
@@ -1351,8 +1372,18 @@ async fn handle_inbound_message(
             None
         }
         Ok(MumbleMessage::UdpTunnel(payload)) => {
-            if let Err(err) =
-                handle_tunneled_udp_payload(&payload, state, tcp_tunnel_crypt, event_tx).await
+            if !state.lock().await.opus_available() {
+                return None;
+            }
+            if let Err(err) = crate::udp::handle_plain_packet(
+                &payload,
+                VoiceRoute::Tcp,
+                state,
+                event_tx,
+                #[cfg(feature = "audio")]
+                playback,
+            )
+            .await
             {
                 tracing::warn!("failed to handle tunneled udp payload: {err}");
             }
@@ -1378,86 +1409,6 @@ async fn handle_inbound_message(
     }
 }
 
-async fn handle_tunneled_udp_payload(
-    ciphertext: &[u8],
-    state: &Arc<Mutex<ClientState>>,
-    tcp_tunnel_crypt: &mut Option<CryptStateOcb2>,
-    event_tx: &broadcast::Sender<MumbleEvent>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if ciphertext.is_empty() {
-        return Ok(());
-    }
-
-    // Real servers commonly tunnel plaintext MumbleUDP frames over TCP (TLS already provides
-    // transport security). Some implementations tunnel the encrypted UDP datagram.
-    // Support both.
-    match ciphertext[0] {
-        0 => {
-            if let Ok(audio) = crate::proto::mumble_udp::Audio::decode(&ciphertext[1..]) {
-                if let Some(packet) = VoicePacket::from_proto(&audio) {
-                    let _ = event_tx.send(MumbleEvent::UdpAudio(packet));
-                }
-                return Ok(());
-            }
-        }
-        1 => {
-            if let Ok(ping) = crate::proto::mumble_udp::Ping::decode(&ciphertext[1..]) {
-                let _ = event_tx.send(MumbleEvent::UdpPing(ping));
-                return Ok(());
-            }
-        }
-        _ => {}
-    }
-
-    if tcp_tunnel_crypt.is_none() {
-        let params = {
-            let guard = state.lock().await;
-            guard.udp.clone()
-        };
-        if let Some(params) = params {
-            let mut crypt = CryptStateOcb2::new();
-            crypt.set_key(&params.key, &params.client_nonce, &params.server_nonce);
-            *tcp_tunnel_crypt = Some(crypt);
-        } else {
-            // No crypt state yet; ignore tunneled packets.
-            return Ok(());
-        }
-    }
-
-    let plain = match tcp_tunnel_crypt
-        .as_mut()
-        .expect("tunnel crypt initialized")
-        .decrypt(ciphertext)
-    {
-        Ok(plain) => plain,
-        Err(err) => {
-            tracing::debug!(error=?err, "dropping tunneled udp packet");
-            return Ok(());
-        }
-    };
-
-    if plain.is_empty() {
-        return Ok(());
-    }
-
-    match plain[0] {
-        0 => {
-            // MSG_TYPE_AUDIO
-            let audio = crate::proto::mumble_udp::Audio::decode(&plain[1..])?;
-            if let Some(packet) = VoicePacket::from_proto(&audio) {
-                let _ = event_tx.send(MumbleEvent::UdpAudio(packet));
-            }
-        }
-        1 => {
-            // MSG_TYPE_PING
-            let ping = crate::proto::mumble_udp::Ping::decode(&plain[1..])?;
-            let _ = event_tx.send(MumbleEvent::UdpPing(ping));
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 fn update_udp_state_with_cryptsetup(
     state: &mut ClientState,
     setup: &CryptSetup,
@@ -1466,34 +1417,34 @@ fn update_udp_state_with_cryptsetup(
     let client = setup.client_nonce.as_deref();
     let server = setup.server_nonce.as_deref();
 
-    if let (Some(key), Some(client), Some(server)) = (key, client, server) {
-        if key.len() == 16 && client.len() == 16 && server.len() == 16 {
+    match (key, client, server) {
+        (Some(key), Some(client), Some(server)) => {
             let params = UdpState {
-                key: slice_to_array(key),
-                client_nonce: slice_to_array(client),
-                server_nonce: slice_to_array(server),
+                key: key.try_into().ok()?,
+                client_nonce: client.try_into().ok()?,
+                server_nonce: server.try_into().ok()?,
             };
+            // Never rewind an active key, including after a directional resync.
+            if state.udp.as_ref().is_some_and(|p| p.key == params.key) {
+                return None;
+            }
             state.udp = Some(params.clone());
             state.udp_ready = false;
-            return Some(CryptUpdate::Full(params));
+            Some(CryptUpdate::Full(params))
         }
-    }
-
-    if let Some(server) = server {
-        if server.len() == 16 {
-            if let Some(existing) = state.udp.as_mut() {
-                let server_nonce = slice_to_array(server);
-                existing.server_nonce = server_nonce;
-                return Some(CryptUpdate::Resync {
-                    server_nonce,
-                    client_nonce: existing.client_nonce,
-                });
-            } else {
-                tracing::warn!("received CryptSetup resync without existing UDP state");
+        (None, None, Some(server)) => {
+            let nonce = server.try_into().ok()?;
+            let params = state.udp.as_mut()?;
+            if params.server_nonce == nonce {
+                return None;
             }
+            params.server_nonce = nonce;
+            state.local_ping.resync = Some(state.local_ping.resync.unwrap_or(0).saturating_add(1));
+            Some(CryptUpdate::Resync(nonce))
         }
+        (None, None, None) => Some(CryptUpdate::Request),
+        _ => None,
     }
-    None
 }
 
 async fn apply_channel_state_update(state: &Arc<Mutex<ClientState>>, message: &ChannelState) {
@@ -1537,69 +1488,6 @@ fn apply_user_remove_update(state: &mut ClientState, message: &UserRemove) {
     state.users.remove(&session);
 }
 
-fn slice_to_array(bytes: &[u8]) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    out.copy_from_slice(bytes);
-    out
-}
-
-fn generate_udp_state() -> UdpState {
-    let mut key = [0u8; 16];
-    let mut client_nonce = [0u8; 16];
-    OsRng.fill_bytes(&mut key);
-    OsRng.fill_bytes(&mut client_nonce);
-    UdpState {
-        key,
-        client_nonce,
-        server_nonce: [0u8; 16],
-    }
-}
-
-async fn ensure_udp_state(state: &Arc<Mutex<ClientState>>) -> UdpState {
-    let mut guard = state.lock().await;
-    if let Some(existing) = guard.udp.clone() {
-        return existing;
-    }
-    let generated = generate_udp_state();
-    guard.udp = Some(generated.clone());
-    guard.udp_ready = false;
-    generated
-}
-
-async fn send_udp_state_message<W>(
-    writer: &mut W,
-    state: &Arc<Mutex<ClientState>>,
-    include_key: bool,
-    include_client: bool,
-) -> Result<(), MumbleError>
-where
-    W: AsyncWrite + Unpin,
-{
-    let params = {
-        let guard = state.lock().await;
-        guard.udp.clone()
-    };
-
-    if let Some(params) = params {
-        let setup = CryptSetup {
-            key: if include_key {
-                Some(params.key.to_vec())
-            } else {
-                None
-            },
-            client_nonce: if include_client {
-                Some(params.client_nonce.to_vec())
-            } else {
-                None
-            },
-            ..Default::default()
-        };
-        send_message(writer, TcpMessageKind::CryptSetup, &setup).await?;
-    }
-
-    Ok(())
-}
-
 async fn send_cryptsetup_request<W>(writer: &mut W) -> Result<(), MumbleError>
 where
     W: AsyncWrite + Unpin,
@@ -1615,8 +1503,7 @@ async fn handle_crypt_update(
     event_tx: &broadcast::Sender<MumbleEvent>,
     udp_options: &UdpOptions,
     udp_tunnel: &mut Option<UdpTunnel>,
-    tcp_tunnel_crypt: &mut Option<CryptStateOcb2>,
-    udp_ready: &tokio::sync::Notify,
+    udp_ready: &Arc<tokio::sync::Notify>,
     writer: &mut (impl AsyncWrite + Unpin),
     resync_tx: &mpsc::Sender<()>,
     udp_resync_interval: Duration,
@@ -1624,11 +1511,6 @@ async fn handle_crypt_update(
 ) -> Result<(), &'static str> {
     match update {
         CryptUpdate::Full(params) => {
-            // Keep a TCP-tunnel decrypt state in sync even if UDP is disabled.
-            if let Some(crypt) = tcp_tunnel_crypt.as_mut() {
-                crypt.set_key(&params.key, &params.client_nonce, &params.server_nonce);
-            }
-
             let arc_params = Arc::new(params.clone());
 
             if !udp_options.enable {
@@ -1641,6 +1523,8 @@ async fn handle_crypt_update(
                 }
             } else if let Some(target) = udp_options.target {
                 match UdpTunnel::start(
+                    udp_ready.clone(),
+                    state.clone(),
                     target,
                     Arc::clone(&arc_params),
                     event_tx.clone(),
@@ -1655,7 +1539,7 @@ async fn handle_crypt_update(
                         tracing::info!("UDP tunnel established");
                         *udp_tunnel = Some(tunnel);
                         let mut guard = state.lock().await;
-                        guard.udp_ready = true;
+                        guard.udp_local = true;
                         drop(guard);
                         udp_ready.notify_waiters();
                     }
@@ -1667,63 +1551,32 @@ async fn handle_crypt_update(
                 );
             }
         }
-        CryptUpdate::Resync {
-            server_nonce,
-            client_nonce,
-        } => {
-            if let Some(crypt) = tcp_tunnel_crypt.as_mut() {
-                crypt.set_decrypt_iv(&server_nonce);
-                crypt.set_encrypt_iv(&client_nonce);
-            }
-
-            if !udp_options.enable {
-                return Ok(());
-            }
-
-            if udp_tunnel.is_none() {
-                if let Some(params) = {
-                    let guard = state.lock().await;
-                    guard.udp.clone()
-                } {
-                    if let Some(target) = udp_options.target {
-                        match UdpTunnel::start(
-                            target,
-                            Arc::new(params),
-                            event_tx.clone(),
-                            #[cfg(feature = "audio")]
-                            playback.clone(),
-                            resync_tx.clone(),
-                            udp_resync_interval,
-                        )
-                        .await
-                        {
-                            Ok(tunnel) => {
-                                tracing::info!("UDP tunnel established");
-                                *udp_tunnel = Some(tunnel);
-                                let mut guard = state.lock().await;
-                                guard.udp_ready = true;
-                                drop(guard);
-                                udp_ready.notify_waiters();
-                            }
-                            Err(err) => tracing::warn!("failed to start UDP tunnel: {err}"),
-                        }
-                    } else {
-                        tracing::warn!(
-                            "UDP resync requested but no resolved target address; cannot start tunnel"
-                        );
-                    }
-                }
-            }
-
+        CryptUpdate::Resync(nonce) => {
             if let Some(tunnel) = udp_tunnel.as_ref() {
-                if let Err(err) = tunnel.resync(server_nonce, client_nonce).await {
-                    tracing::warn!("failed to apply UDP resync: {err}");
-                }
+                tunnel
+                    .resync(nonce)
+                    .await
+                    .map_err(|_| "UDP resync failed")?;
             }
-
-            if let Err(err) = send_udp_state_message(writer, state, false, true).await {
-                tracing::warn!("failed to acknowledge UDP resync: {err}");
-                return Err("failed to acknowledge UDP resync");
+        }
+        CryptUpdate::Request => {
+            let nonce = match udp_tunnel.as_ref() {
+                Some(tunnel) => Some(
+                    tunnel
+                        .sending_nonce()
+                        .await
+                        .map_err(|_| "UDP task stopped")?,
+                ),
+                None => state.lock().await.udp.as_ref().map(|p| p.client_nonce),
+            };
+            if let Some(nonce) = nonce {
+                let reply = CryptSetup {
+                    client_nonce: Some(nonce.to_vec()),
+                    ..Default::default()
+                };
+                send_message(writer, TcpMessageKind::CryptSetup, &reply)
+                    .await
+                    .map_err(|_| "failed to reply to UDP resync")?;
             }
         }
     }
@@ -1848,7 +1701,7 @@ impl ServerCertVerifier for NoCertificateVerification {
 }
 
 async fn send_version(stream: &mut TlsStream<TcpStream>) -> Result<(), MumbleError> {
-    let version = build_version_message();
+    let version = crate::messages::local_version();
     send_message(stream, TcpMessageKind::Version, &version).await
 }
 
@@ -1858,11 +1711,6 @@ async fn send_authenticate(
 ) -> Result<(), MumbleError> {
     let message = build_authenticate_message(config);
     send_message(stream, TcpMessageKind::Authenticate, &message).await
-}
-
-async fn send_codec_version(stream: &mut TlsStream<TcpStream>) -> Result<(), MumbleError> {
-    let message = build_codec_version_message();
-    send_message(stream, TcpMessageKind::CodecVersion, &message).await
 }
 
 async fn send_message<W, M>(
@@ -1882,35 +1730,6 @@ where
         .map_err(MumbleError::Network)
 }
 
-async fn initiate_udp_handshake(
-    stream: &mut TlsStream<TcpStream>,
-    state: &Arc<Mutex<ClientState>>,
-) -> Result<(), MumbleError> {
-    let _ = ensure_udp_state(state).await;
-    send_udp_state_message(stream, state, true, true).await
-}
-
-fn build_version_message() -> Version {
-    use crate::messages::PROTOCOL_VERSION;
-    use std::env;
-
-    let major = PROTOCOL_VERSION.0 as u64;
-    let minor = PROTOCOL_VERSION.1 as u64;
-    let patch = PROTOCOL_VERSION.2 as u64;
-
-    let version_v1_patch = PROTOCOL_VERSION.2.min(255);
-    let version_v1 = (PROTOCOL_VERSION.0 << 16) | (PROTOCOL_VERSION.1 << 8) | version_v1_patch;
-    let version_v2 = (major << 48) | (minor << 32) | (patch << 16);
-
-    Version {
-        version_v1: Some(version_v1),
-        version_v2: Some(version_v2),
-        release: Some(format!("mumble-rs {}", env!("CARGO_PKG_VERSION"))),
-        os: Some(format!("{} {}", env::consts::OS, env::consts::ARCH)),
-        os_version: Some(format!("Rust {}", env!("CARGO_PKG_VERSION"))),
-    }
-}
-
 fn build_authenticate_message(config: &ConnectionConfig) -> Authenticate {
     Authenticate {
         username: Some(config.username.clone()),
@@ -1919,15 +1738,6 @@ fn build_authenticate_message(config: &ConnectionConfig) -> Authenticate {
         celt_versions: Vec::new(),
         opus: Some(true),
         client_type: Some(i32::from(config.client_type)),
-    }
-}
-
-fn build_codec_version_message() -> CodecVersion {
-    CodecVersion {
-        alpha: -2147483637,
-        beta: -2147483637,
-        prefer_alpha: false,
-        opus: Some(true),
     }
 }
 
@@ -1945,6 +1755,10 @@ mod tests {
             timestamp: Some(current_millis().saturating_sub(5)),
             ..Default::default()
         };
+        state.pending_pings.push_back((
+            ping.timestamp.unwrap(),
+            Instant::now() - Duration::from_millis(5),
+        ));
         apply_latency_metrics(&mut state, &ping);
         assert!(state.last_ping_received_ms.is_some());
         assert!(state.ping_average_ms >= 0.0);
@@ -2203,11 +2017,16 @@ mod tests {
         let envelope =
             MessageEnvelope::try_from_message(TcpMessageKind::CryptSetup, &crypt).unwrap();
 
-        let mut tunnel_crypt: Option<CryptStateOcb2> = None;
         let udp_notify = tokio::sync::Notify::new();
-        let update =
-            handle_inbound_message(envelope, &state, &event_tx, &mut tunnel_crypt, &udp_notify)
-                .await;
+        let update = handle_inbound_message(
+            envelope,
+            &state,
+            &event_tx,
+            #[cfg(feature = "audio")]
+            None,
+            &udp_notify,
+        )
+        .await;
         match update {
             Some(CryptUpdate::Full(params)) => {
                 assert_eq!(params.key, key);

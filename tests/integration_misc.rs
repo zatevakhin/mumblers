@@ -376,3 +376,185 @@ async fn rapid_connect_disconnect_cycles() {
         "only the observer should be connected"
     );
 }
+
+#[tokio::test]
+async fn private_position_and_gain() {
+    let (port, _) = start_server().await;
+    let (a, id, _) = connect_client(port, "speaker", true).await;
+    let (b, _, _) = connect_client(port, "matching", false).await;
+    let (c, _, _) = connect_client(port, "other", true).await;
+    let mut monitor = c.subscribe_events();
+    for (peer, context) in [(&a, 1), (&b, 1), (&c, 2)] {
+        let mut events = peer.subscribe_events();
+        let session = peer.state().await.session_id;
+        peer.send_message(MumbleMessage::UserState(
+            mumblers::proto::mumble::UserState {
+                session,
+                plugin_context: Some(vec![context]),
+                plugin_identity: Some("private".into()),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+        wait_for_event(
+            &mut events,
+            Duration::from_secs(1),
+            |e| matches!(e,MumbleEvent::UserState(s) if s.session==session && s.actor==session),
+        )
+        .await
+        .unwrap();
+    }
+    while let Ok(event) = monitor.try_recv() {
+        if let MumbleEvent::UserState(s) = event {
+            assert!(s.plugin_identity.is_none() && s.plugin_context.is_none());
+        }
+    }
+    let mut yes = b.subscribe_events();
+    let mut no = c.subscribe_events();
+    a.send_audio(VoicePacket {
+        header: AudioHeader::Target(0),
+        sender_session: Some(9999),
+        frame_number: 0,
+        opus_data: vec![0xf8, 255, 254],
+        positional_data: Some([1., 2., 3.]),
+        volume_adjustment: Some(2.),
+        is_terminator: false,
+    })
+    .await
+    .unwrap();
+    for (rx, xyz) in [(&mut yes, Some([1., 2., 3.])), (&mut no, None)] {
+        let Some(MumbleEvent::UdpAudio(p)) = wait_for_event(rx, Duration::from_secs(1), |e| {
+            matches!(e, MumbleEvent::UdpAudio(_))
+        })
+        .await
+        else {
+            panic!()
+        };
+        assert_eq!(p.sender_session, Some(id));
+        assert_eq!(p.positional_data, xyz);
+        assert_eq!(p.volume_adjustment, None);
+    }
+}
+
+#[cfg(feature = "audio")]
+#[tokio::test]
+async fn simultaneous_pcm_survives_jitter_loss_and_disable() {
+    use mumblers::audio::AudioEncoder;
+    for udp in [false, true] {
+        let (port, _) = start_server().await;
+        let (a, aid, _) = connect_client(port, "speaker-a", udp).await;
+        let (b, bid, _) = connect_client(port, "speaker-b", !udp).await;
+        let (listener, _, _) = connect_client(port, "listener", udp).await;
+        let mut rx = listener.subscribe_events();
+        let make = |period| {
+            let mut enc = AudioEncoder::new(0).unwrap();
+            (0..6)
+                .map(|k| {
+                    enc.encode_frame(
+                        &(0..960)
+                            .map(|i| (((i + 960 * k) % period - 20) * 300) as i16)
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let left = make(41);
+        let right = make(79);
+        if udp {
+            let mut ack = a.subscribe_events();
+            listener.send_audio(left[0].clone()).await.unwrap();
+            wait_for_event(&mut ack, Duration::from_secs(2), |e| {
+                matches!(e, MumbleEvent::UdpAudio(_))
+            })
+            .await
+            .unwrap();
+        }
+        for i in [1, 0, 1, 3, 4] {
+            a.send_audio(left[i].clone()).await.unwrap();
+            b.send_audio(right[i].clone()).await.unwrap();
+        }
+        let mut decoded = std::collections::HashMap::<u32, Vec<_>>::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while decoded.values().map(Vec::len).sum::<usize>() < 8 {
+                if let MumbleEvent::AudioChunk { session_id, chunk } = rx.recv().await.unwrap() {
+                    decoded.entry(session_id).or_default().push(chunk);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        for (id, packets) in [(aid, &left), (bid, &right)] {
+            let chunks = &decoded[&id];
+            assert_eq!(
+                chunks.iter().map(|p| p.frame_number).collect::<Vec<_>>(),
+                [0, 2, 6, 8]
+            );
+            let mut decoder = opus::Decoder::new(48000, opus::Channels::Mono).unwrap();
+            for (p, i) in chunks.iter().zip([0, 1, 3, 4]) {
+                let mut pcm = [0; 960];
+                decoder
+                    .decode(&packets[i].opus_data, &mut pcm, false)
+                    .unwrap();
+                assert!(p.pcm == pcm, "decoder not in sequence");
+                assert_eq!(p.sender_session, Some(id));
+                assert!(p.arrival_time.elapsed() < Duration::from_millis(500));
+            }
+        }
+        let manager = listener.audio_playback().unwrap();
+        manager.set_receive_sound(aid, false).await;
+        a.send_audio(left[5].clone()).await.unwrap();
+        b.send_audio(right[5].clone()).await.unwrap();
+        wait_for_event(&mut rx, Duration::from_secs(1), |e| {
+            if let MumbleEvent::AudioChunk { session_id, .. } = e {
+                assert_eq!(*session_id, bid);
+                true
+            } else {
+                false
+            }
+        })
+        .await
+        .unwrap();
+        manager.set_receive_sound(aid, true).await;
+        assert!(
+            wait_for_event(&mut rx, Duration::from_millis(150), |e| matches!(
+                e,
+                MumbleEvent::AudioChunk { .. }
+            ))
+            .await
+            .is_none()
+        );
+    }
+}
+
+#[cfg(feature = "audio")]
+#[tokio::test]
+async fn departure_discards_pending_pcm() {
+    let (port, _) = start_server().await;
+    let (a, id, _) = connect_client(port, "departing", false).await;
+    let (b, _, _) = connect_client(port, "receiving", false).await;
+    let mut events = b.subscribe_events();
+    let manager = b.audio_playback().unwrap();
+    let mut enc = mumblers::audio::AudioEncoder::new(0).unwrap();
+    let mut p = enc.encode_frame(&[345; 960]).unwrap();
+    p.sender_session = Some(id);
+    manager.ingest(&p).await.unwrap();
+    drop(a);
+    wait_for_event(
+        &mut events,
+        Duration::from_secs(2),
+        |e| matches!(e,MumbleEvent::UserRemove(r) if r.session==id),
+    )
+    .await
+    .unwrap();
+    assert!(manager.drain_all().await.is_empty());
+    assert!(
+        wait_for_event(&mut events, Duration::from_millis(150), |e| matches!(
+            e,
+            MumbleEvent::AudioChunk { .. }
+        ))
+        .await
+        .is_none()
+    );
+}

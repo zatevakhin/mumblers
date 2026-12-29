@@ -66,6 +66,16 @@ pub struct VoicePacket {
     pub is_terminator: bool,
 }
 
+// One type byte and four protection bytes count even when carried by TLS.
+pub(crate) const MAX_AUDIO_PROTO: usize = 1024 - 5;
+
+pub(crate) fn valid_audio(audio: &mumble_udp::Audio, encoded: usize) -> bool {
+    encoded <= MAX_AUDIO_PROTO
+        && !audio.opus_data.is_empty()
+        && matches!(audio.positional_data.len(), 0 | 3)
+        && audio.positional_data.iter().all(|v| v.is_finite())
+}
+
 impl VoicePacket {
     /// Serialise the packet into the protobuf structure used on the wire.
     pub fn into_proto(self) -> mumble_udp::Audio {
@@ -270,6 +280,16 @@ impl AudioEncoder {
         Ok(packet)
     }
 
+    /// Encode the final 20 ms of speech. The next frame starts at zero
+    /// with a fresh Opus prediction state, preserving target and bitrate.
+    pub fn finish_frame(&mut self, pcm: &[i16]) -> Result<VoicePacket, AudioEncodeError> {
+        let mut packet = self.encode_frame(pcm)?;
+        packet.is_terminator = true;
+        self.encoder.reset_state()?;
+        self.reset_sequence();
+        Ok(packet)
+    }
+
     fn next_frame_number(&mut self) -> u64 {
         self.next_frame_number_at(Instant::now())
     }
@@ -348,6 +368,10 @@ pub struct SoundChunk {
     pub header: AudioHeader,
     /// Session identifier of the sender, when provided.
     pub sender_session: Option<u32>,
+    /// XYZ in the matching positional context, if present.
+    pub positional_data: Option<[f32; 3]>,
+    /// Server multiplier; PCM is unscaled.
+    pub volume_adjustment: Option<f32>,
     /// Timestamp when this chunk arrived locally.
     pub arrival_time: Instant,
     /// Scheduled playout time derived from the frame sequence numbers.
@@ -544,6 +568,8 @@ impl ReceivedAudioQueue {
             frame_number: packet.frame_number,
             header: packet.header,
             sender_session: packet.sender_session,
+            positional_data: packet.positional_data,
+            volume_adjustment: packet.volume_adjustment,
             arrival_time: arrival,
             target_playback_time,
             duration,
@@ -606,80 +632,213 @@ impl ReceivedAudioQueue {
     }
 }
 
-/// Shared jitter buffer manager coordinating playback per remote session.
+#[cfg(feature = "audio")]
+struct Pending {
+    packet: VoicePacket,
+    arrival: Instant,
+    epoch: u64,
+}
+
+#[cfg(feature = "audio")]
+struct Speaker {
+    pending: VecDeque<Pending>,
+    decoder: ReceivedAudioQueue,
+    epoch: u64,
+    emitted: Option<(u64, u64)>,
+    anchor: Option<(u64, u64, Instant)>,
+    last: Option<Instant>,
+    dropped: u64,
+}
+
+#[cfg(feature = "audio")]
+impl Speaker {
+    const DELAY: Duration = Duration::from_millis(60);
+    const LIMIT: Duration = Duration::from_millis(200);
+    fn new() -> Result<Self, AudioDecodeError> {
+        Ok(Self {
+            pending: VecDeque::new(),
+            decoder: ReceivedAudioQueue::new()?,
+            epoch: 0,
+            emitted: None,
+            anchor: None,
+            last: None,
+            dropped: 0,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.pending.clear();
+        self.decoder.clear();
+        self.emitted = None;
+        self.anchor = None;
+        self.last = None;
+        self.epoch = 0;
+    }
+
+    fn push(&mut self, p: &VoicePacket, now: Instant) {
+        if !self.decoder.receive_sound {
+            return;
+        }
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) >= SEQUENCE_RESET_INTERVAL)
+        {
+            self.reset();
+        }
+        if self
+            .pending
+            .iter()
+            .any(|q| q.packet.is_terminator && q.packet == *p)
+        {
+            return;
+        }
+        let key = (self.epoch, p.frame_number);
+        if self.emitted.is_some_and(|old| key <= old) {
+            return;
+        }
+        let idx = self
+            .pending
+            .partition_point(|q| (q.epoch, q.packet.frame_number) < key);
+        if p.is_terminator {
+            self.pending.truncate(idx);
+        } else if self
+            .pending
+            .get(idx)
+            .is_some_and(|q| (q.epoch, q.packet.frame_number) == key)
+        {
+            return;
+        }
+        self.pending.insert(
+            idx,
+            Pending {
+                packet: p.clone(),
+                arrival: now,
+                epoch: self.epoch,
+            },
+        );
+        if self.pending.len() > 32 {
+            self.pending.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.last = Some(now);
+        if p.is_terminator {
+            self.epoch = self.epoch.saturating_add(1);
+        }
+    }
+
+    fn drain(&mut self, session: u32, now: Instant, force: bool, out: &mut Vec<(u32, SoundChunk)>) {
+        while let Some(q) = self.pending.front() {
+            let n = q.packet.frame_number;
+            let due = self
+                .anchor
+                .and_then(|(epoch, first, time)| {
+                    if epoch != q.epoch {
+                        return None;
+                    }
+                    time.checked_add(Duration::from_millis(
+                        n.saturating_sub(first).saturating_mul(SEQUENCE_TICK_MS),
+                    ))
+                })
+                .filter(|&time| time <= q.arrival + Self::LIMIT && time + Self::DELAY >= q.arrival)
+                .unwrap_or(q.arrival + Self::DELAY);
+            if !force && due > now {
+                break;
+            }
+            let Some(q) = self.pending.pop_front() else {
+                break;
+            };
+            self.emitted = Some((q.epoch, n));
+            if !force && now.saturating_duration_since(q.arrival) > Self::LIMIT {
+                self.dropped = self.dropped.saturating_add(1);
+                self.anchor = None;
+                self.decoder.clear();
+                continue;
+            }
+            // Skip missing sequence slots. Only ordered packets touch Opus state.
+            self.anchor = Some((q.epoch, n, due));
+            match self.decoder.decode_packet_at(&q.packet, q.arrival) {
+                Ok(mut chunk) => {
+                    chunk.target_playback_time = due;
+                    out.push((session, chunk));
+                }
+                Err(_) => self.dropped = self.dropped.saturating_add(1),
+            }
+            if q.packet.is_terminator {
+                self.decoder.clear();
+                self.anchor = None;
+            }
+        }
+    }
+}
+
+/// Shared PCM playout. Per speaker, hold compressed frames for 60 ms before
+/// decode, skip missing slots, and discard beyond 32 packets or 200 ms age.
+/// Broadcast consumers also observe `RecvError::Lagged` when they fall behind.
 #[cfg(feature = "audio")]
 #[derive(Default)]
 pub struct AudioPlaybackManager {
-    queues: Mutex<HashMap<u32, ReceivedAudioQueue>>,
+    queues: Mutex<HashMap<u32, Speaker>>,
 }
 
 #[cfg(feature = "audio")]
 impl AudioPlaybackManager {
-    /// Construct a new playback manager.
     pub fn new() -> Self {
-        Self {
-            queues: Mutex::new(HashMap::new()),
-        }
+        Self::default()
     }
 
-    /// Decode and enqueue an inbound voice packet for the associated session.
+    /// Queue a packet for ordered decoding; unknown speakers are never synthesized.
     pub async fn ingest(&self, packet: &VoicePacket) -> Result<(), AudioDecodeError> {
-        let session = packet.sender_session.unwrap_or(0);
-        let mut guard = self.queues.lock().await;
-        let queue = match guard.entry(session) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(ReceivedAudioQueue::new()?),
+        let Some(id @ 1..) = packet.sender_session else {
+            return Ok(());
         };
-        queue.add(packet)?;
+        let mut queues = self.queues.lock().await;
+        let speaker = match queues.entry(id) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(Speaker::new()?),
+        };
+        speaker.push(packet, Instant::now());
         Ok(())
     }
 
-    /// Retrieve all chunks whose scheduled playout time has elapsed.
+    async fn drain(&self, now: Instant, force: bool) -> Vec<(u32, SoundChunk)> {
+        let mut out = Vec::new();
+        for (&session, speaker) in self.queues.lock().await.iter_mut() {
+            speaker.drain(session, now, force, &mut out);
+        }
+        out
+    }
+
     pub async fn drain_ready(&self, now: Instant) -> Vec<(u32, SoundChunk)> {
-        let mut guard = self.queues.lock().await;
-        let mut ready = Vec::new();
-        for (&session, queue) in guard.iter_mut() {
-            while let Some(chunk) = queue.pop_ready(now) {
-                ready.push((session, chunk));
-            }
-        }
-        ready
+        self.drain(now, false).await
     }
-
-    /// Flush all buffered audio, irrespective of target time.
     pub async fn drain_all(&self) -> Vec<(u32, SoundChunk)> {
-        let mut guard = self.queues.lock().await;
-        let mut ready = Vec::new();
-        for (&session, queue) in guard.iter_mut() {
-            while let Some(chunk) = queue.pop_front() {
-                ready.push((session, chunk));
-            }
-        }
-        ready
+        self.drain(Instant::now(), true).await
     }
-
-    /// Toggle whether audio should be buffered for a specific session.
-    ///
-    /// Disabling and a disabled-to-enabled transition drop buffered chunks and reset decoder and
-    /// timing state before any fresh audio is accepted.
+    /// Number discarded due to age, capacity or decoder errors for this session.
+    pub async fn dropped(&self, session: u32) -> u64 {
+        self.queues
+            .lock()
+            .await
+            .get(&session)
+            .map_or(0, |s| s.dropped)
+    }
+    pub async fn remove(&self, session: u32) {
+        self.queues.lock().await.remove(&session);
+    }
+    pub async fn clear(&self) {
+        self.queues.lock().await.clear();
+    }
     pub async fn set_receive_sound(&self, session: u32, enabled: bool) {
-        let mut guard = self.queues.lock().await;
-        match guard.entry(session) {
-            Entry::Occupied(mut entry) => entry.get_mut().set_receive_sound(enabled),
-            Entry::Vacant(entry) => match ReceivedAudioQueue::new() {
-                Ok(mut queue) => {
-                    queue.set_receive_sound(enabled);
-                    entry.insert(queue);
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        session,
-                        enabled,
-                        "failed to create audio receive queue while toggling reception"
-                    );
-                }
-            },
+        let mut queues = self.queues.lock().await;
+        if let Entry::Vacant(e) = queues.entry(session) {
+            let Ok(speaker) = Speaker::new() else { return };
+            e.insert(speaker);
+        }
+        if let Some(s) = queues.get_mut(&session) {
+            if s.decoder.receive_sound != enabled {
+                s.reset();
+                s.decoder.set_receive_sound(enabled);
+            }
         }
     }
 }
@@ -758,6 +917,18 @@ mod audio_feature_tests {
 
     fn drain_frame_numbers(queue: &mut ReceivedAudioQueue) -> Vec<u64> {
         std::iter::from_fn(|| queue.pop_front().map(|chunk| chunk.frame_number)).collect()
+    }
+
+    #[test]
+    fn terminal_restart() {
+        let mut encoder = AudioEncoder::new(0).unwrap();
+        let pcm = vec![2345; encoder.frame_size()];
+        let first = encoder.encode_frame(&pcm).unwrap();
+        assert!(encoder.finish_frame(&pcm[1..]).is_err());
+        let end = encoder.finish_frame(&pcm).unwrap();
+        assert!(end.is_terminator && !end.opus_data.is_empty());
+        assert_eq!(end.frame_number, 2);
+        assert_eq!(encoder.encode_frame(&pcm).unwrap(), first);
     }
 
     #[test]
@@ -1158,4 +1329,38 @@ mod audio_feature_tests {
         assert_eq!(chunks[0].0, 42);
         assert_eq!(chunks[0].1.frame_number, packet.frame_number);
     }
+}
+
+#[cfg(all(test, feature = "audio"))]
+#[test]
+fn playout_is_bounded_even_at_sequence_saturation() {
+    let mut speaker = Speaker::new().unwrap();
+    let now = Instant::now();
+    let mut enc = AudioEncoder::new(0).unwrap();
+    let mut p = enc.encode_frame(&[500; 960]).unwrap();
+    for i in 0..50 {
+        p.frame_number = i;
+        speaker.push(&p, now);
+    }
+    assert_eq!(speaker.pending.len(), 32);
+    assert_eq!(speaker.dropped, 18);
+    let mut out = Vec::new();
+    speaker.drain(1, now + Duration::from_secs(1), false, &mut out);
+    assert!(out.is_empty());
+    assert_eq!(speaker.dropped, 50);
+    p.frame_number = u64::MAX;
+    speaker.push(&p, now);
+    speaker.drain(1, now + Speaker::LIMIT, false, &mut out);
+    assert_eq!(out.len(), 1);
+    p.frame_number = 0;
+    speaker.push(&p, now + Duration::from_secs(4));
+    assert!(speaker.pending.is_empty());
+    speaker.push(&p, now + SEQUENCE_RESET_INTERVAL);
+    speaker.drain(
+        1,
+        now + SEQUENCE_RESET_INTERVAL + Speaker::DELAY,
+        false,
+        &mut out,
+    );
+    assert_eq!(out[1].1.frame_number, 0);
 }

@@ -62,6 +62,31 @@ impl ClientUserInfo {
     }
 }
 
+/// Transport selected for outbound or observed on inbound voice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceRoute {
+    Udp,
+    Tcp,
+}
+
+/// Running moments of matching probe round trips. Variance is population variance.
+#[derive(Clone, Debug, Default)]
+pub struct Latency {
+    pub samples: u64,
+    pub mean_ms: f64,
+    pub variance_ms2: f64,
+}
+impl Latency {
+    pub(crate) fn observe(&mut self, ms: f64) {
+        let count = self.samples as f64;
+        self.samples = self.samples.saturating_add(1);
+        let delta = ms - self.mean_ms;
+        self.mean_ms += delta / self.samples as f64;
+        self.variance_ms2 =
+            (self.variance_ms2 * count + delta * (ms - self.mean_ms)) / self.samples as f64;
+    }
+}
+
 /// Client-side state captured after connecting.
 #[derive(Clone, Debug)]
 pub struct ClientState {
@@ -73,6 +98,13 @@ pub struct ClientState {
     pub ping_received: u64,
     /// Average round-trip time in milliseconds.
     pub ping_average_ms: f64,
+    pub ping_variance_ms2: f64,
+    pub udp_ping: Latency,
+    /// Last authenticated, matched peer report, never merged into local counters.
+    pub peer_ping: Option<crate::proto::mumble::Ping>,
+    /// The local counters reported in the next control Ping.
+    pub local_ping: crate::proto::mumble::Ping,
+    pub(crate) pending_pings: std::collections::VecDeque<(u64, std::time::Instant)>,
     /// Timestamp (ms since UNIX epoch) when the last ping was received.
     pub last_ping_received_ms: Option<u128>,
     /// Session identifier assigned by the server.
@@ -87,17 +119,37 @@ pub struct ClientState {
     pub welcome_text: Option<String>,
     /// Server-provided codec negotiation preferences.
     pub codec_version: Option<CodecVersion>,
+    pub(crate) modern: bool,
     /// Server configuration limits received via ServerConfig message.
     pub server_config: Option<crate::proto::mumble::ServerConfig>,
     /// Cryptographic parameters provided via CryptSetup for the UDP tunnel.
     pub udp: Option<UdpState>,
-    /// True once the UDP tunnel has been started for current UDP parameters.
+    /// Local socket/task exists, independent of peer reachability.
+    pub udp_local: bool,
+    /// A current authenticated Ping was echoed; not proof of voice delivery.
     pub udp_ready: bool,
+    /// Transport of the most recently received Audio, never a Ping.
+    pub received_voice_route: Option<VoiceRoute>,
     /// Channel hierarchy and management.
     pub channels: SharedChannels,
 }
 
 impl ClientState {
+    /// Preferred path for the next voice frame, or None without agreement.
+    pub fn voice_route(&self) -> Option<VoiceRoute> {
+        (self.is_connected && self.opus_available()).then_some(if self.udp_ready {
+            VoiceRoute::Udp
+        } else {
+            VoiceRoute::Tcp
+        })
+    }
+
+    /// Voice requires both a modern wire profile and an active Opus selection.
+    /// A later non-Opus CodecVersion suspends voice, not the control session.
+    pub fn opus_available(&self) -> bool {
+        self.modern && self.codec_version.and_then(|c| c.opus) == Some(true)
+    }
+
     pub fn get_users_in_channel(&self, channel_id: u32) -> Vec<u32> {
         self.users
             .iter()
@@ -134,6 +186,19 @@ impl Default for ClientState {
             ping_sent: 0,
             ping_received: 0,
             ping_average_ms: 0.0,
+            ping_variance_ms2: 0.,
+            udp_ping: Latency::default(),
+            peer_ping: None,
+            pending_pings: Default::default(),
+            local_ping: crate::proto::mumble::Ping {
+                good: Some(0),
+                late: Some(0),
+                lost: Some(0),
+                resync: Some(0),
+                udp_packets: Some(0),
+                tcp_packets: Some(0),
+                ..Default::default()
+            },
             last_ping_received_ms: None,
             session_id: None,
             users: HashMap::new(),
@@ -141,9 +206,12 @@ impl Default for ClientState {
             permissions: None,
             welcome_text: None,
             codec_version: None,
+            modern: false,
             server_config: None,
             udp: None,
+            udp_local: false,
             udp_ready: false,
+            received_voice_route: None,
             channels: crate::channels::new_shared_channels(),
         }
     }

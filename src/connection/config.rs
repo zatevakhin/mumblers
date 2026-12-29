@@ -37,6 +37,10 @@ pub struct ConnectionConfig {
     pub tls_server_name: Option<String>,
     /// Duration to wait for the initial TCP connection attempt.
     pub connect_timeout: Duration,
+    /// Authenticated control probe cadence (default ten seconds).
+    pub ping_interval: Duration,
+    /// Maximum time without a matching control reply (default sixty seconds).
+    pub pong_timeout: Duration,
     /// Allow invalid or self-signed TLS certificates only for explicit development use.
     pub accept_invalid_certs: bool,
     /// Username presented to the server during authentication.
@@ -101,6 +105,8 @@ impl ConnectionConfig {
             port: port_override.unwrap_or(64738),
             tls_server_name: None,
             connect_timeout: Duration::from_secs(10),
+            ping_interval: Duration::from_secs(10),
+            pong_timeout: Duration::from_secs(60),
             accept_invalid_certs: false,
             username: "mumble-rs".to_string(),
             password: None,
