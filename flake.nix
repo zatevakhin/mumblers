@@ -55,6 +55,10 @@
 
         apps.default = self'.apps.mumblersd;
 
+        devShells.wasm = pkgs.mkShell {
+          buildInputs = [(rustToolchain.override {targets = ["wasm32-unknown-unknown"];})];
+        };
+
         devShells.default = pkgs.mkShell {
           buildInputs = [rustToolchain pkgs.libopus pkgs.cmake pkgs.python3];
 

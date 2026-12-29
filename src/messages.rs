@@ -9,6 +9,42 @@ use crate::proto::mumble::{
     Reject, ServerConfig, ServerSync, TextMessage, UserRemove, UserState, Version, VoiceTarget,
 };
 
+/// Newer protocol documentation only. Not negotiated by stock 1.5.939.
+pub const NO_NEW_CONNECTIONS: i32 = 9;
+
+/// Opt-in UserRemove fields from the newer documentation. Keep these out of
+/// the stock schema, including the combined ban bit, on selective requests.
+#[derive(Clone, PartialEq, Message)]
+pub struct BanSelectors {
+    #[prost(bool, optional, tag = "5")]
+    pub ban_certificate: Option<bool>,
+    #[prost(bool, optional, tag = "6")]
+    pub ban_ip: Option<bool>,
+}
+impl BanSelectors {
+    /// Use only with a server known to support the newer docs profile.
+    pub fn request(
+        &self,
+        session: u32,
+        reason: Option<String>,
+    ) -> Result<MumbleMessage, &'static str> {
+        if self.ban_certificate != Some(true) && self.ban_ip != Some(true) {
+            return Err("no ban selector");
+        }
+        let mut payload = UserRemove {
+            session,
+            reason,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        payload.extend(self.encode_to_vec());
+        Ok(MumbleMessage::Unknown(MessageEnvelope::new(
+            TcpMessageKind::UserRemove,
+            payload,
+        )))
+    }
+}
+
 /// Protocol revision tuple (major, minor, patch) advertised to the server.
 pub const PROTOCOL_VERSION: (u32, u32, u32) = (1, 5, 939);
 
@@ -152,6 +188,11 @@ pub enum TcpMessageKind {
     RequestBlob,
     ContextActionModify,
     ContextAction,
+    QueryUsers,
+    Acl,
+    BanList,
+    UserStats,
+    UserList,
     SuggestConfig,
     PluginDataTransmission,
     /// Any message that does not yet have an explicit mapping.
@@ -182,6 +223,11 @@ impl TcpMessageKind {
             23 => TcpMessageKind::RequestBlob,
             16 => TcpMessageKind::ContextActionModify,
             17 => TcpMessageKind::ContextAction,
+            14 => TcpMessageKind::QueryUsers,
+            13 => TcpMessageKind::Acl,
+            10 => TcpMessageKind::BanList,
+            22 => TcpMessageKind::UserStats,
+            18 => TcpMessageKind::UserList,
             25 => TcpMessageKind::SuggestConfig,
             26 => TcpMessageKind::PluginDataTransmission,
             other => TcpMessageKind::Unknown(other),
@@ -211,6 +257,11 @@ impl TcpMessageKind {
             TcpMessageKind::RequestBlob => 23,
             TcpMessageKind::ContextActionModify => 16,
             TcpMessageKind::ContextAction => 17,
+            TcpMessageKind::QueryUsers => 14,
+            TcpMessageKind::Acl => 13,
+            TcpMessageKind::BanList => 10,
+            TcpMessageKind::UserStats => 22,
+            TcpMessageKind::UserList => 18,
             TcpMessageKind::SuggestConfig => 25,
             TcpMessageKind::PluginDataTransmission => 26,
             TcpMessageKind::Unknown(value) => value,
@@ -348,6 +399,11 @@ pub enum MumbleMessage {
     RequestBlob(crate::proto::mumble::RequestBlob),
     ContextActionModify(crate::proto::mumble::ContextActionModify),
     ContextAction(crate::proto::mumble::ContextAction),
+    QueryUsers(crate::proto::mumble::QueryUsers),
+    Acl(crate::proto::mumble::Acl),
+    BanList(crate::proto::mumble::BanList),
+    UserStats(crate::proto::mumble::UserStats),
+    UserList(crate::proto::mumble::UserList),
     SuggestConfig(crate::proto::mumble::SuggestConfig),
     PluginDataTransmission(crate::proto::mumble::PluginDataTransmission),
     /// Message type not yet modeled by this enum.
@@ -377,6 +433,11 @@ impl MumbleMessage {
             MumbleMessage::RequestBlob(_) => TcpMessageKind::RequestBlob,
             MumbleMessage::ContextActionModify(_) => TcpMessageKind::ContextActionModify,
             MumbleMessage::ContextAction(_) => TcpMessageKind::ContextAction,
+            MumbleMessage::QueryUsers(_) => TcpMessageKind::QueryUsers,
+            MumbleMessage::Acl(_) => TcpMessageKind::Acl,
+            MumbleMessage::BanList(_) => TcpMessageKind::BanList,
+            MumbleMessage::UserStats(_) => TcpMessageKind::UserStats,
+            MumbleMessage::UserList(_) => TcpMessageKind::UserList,
             MumbleMessage::SuggestConfig(_) => TcpMessageKind::SuggestConfig,
             MumbleMessage::PluginDataTransmission(_) => TcpMessageKind::PluginDataTransmission,
             MumbleMessage::ServerConfig(_) => TcpMessageKind::ServerConfig,
@@ -417,6 +478,11 @@ impl MumbleMessage {
             MumbleMessage::ContextAction(msg) => {
                 MessageEnvelope::try_from_message(self.kind(), msg)
             }
+            MumbleMessage::QueryUsers(msg) => MessageEnvelope::try_from_message(self.kind(), msg),
+            MumbleMessage::Acl(msg) => MessageEnvelope::try_from_message(self.kind(), msg),
+            MumbleMessage::BanList(msg) => MessageEnvelope::try_from_message(self.kind(), msg),
+            MumbleMessage::UserStats(msg) => MessageEnvelope::try_from_message(self.kind(), msg),
+            MumbleMessage::UserList(msg) => MessageEnvelope::try_from_message(self.kind(), msg),
             MumbleMessage::SuggestConfig(msg) => {
                 MessageEnvelope::try_from_message(self.kind(), msg)
             }
@@ -567,6 +633,44 @@ impl TryFrom<MessageEnvelope> for MumbleMessage {
                         source,
                     })?
             }
+            TcpMessageKind::QueryUsers => {
+                crate::proto::mumble::QueryUsers::decode(envelope.payload.as_slice())
+                    .map(MumbleMessage::QueryUsers)
+                    .map_err(|source| MessageDecodeError::Decode {
+                        kind: TcpMessageKind::QueryUsers,
+                        source,
+                    })?
+            }
+            TcpMessageKind::Acl => crate::proto::mumble::Acl::decode(envelope.payload.as_slice())
+                .map(MumbleMessage::Acl)
+                .map_err(|source| MessageDecodeError::Decode {
+                    kind: TcpMessageKind::Acl,
+                    source,
+                })?,
+            TcpMessageKind::BanList => {
+                crate::proto::mumble::BanList::decode(envelope.payload.as_slice())
+                    .map(MumbleMessage::BanList)
+                    .map_err(|source| MessageDecodeError::Decode {
+                        kind: TcpMessageKind::BanList,
+                        source,
+                    })?
+            }
+            TcpMessageKind::UserStats => {
+                crate::proto::mumble::UserStats::decode(envelope.payload.as_slice())
+                    .map(MumbleMessage::UserStats)
+                    .map_err(|source| MessageDecodeError::Decode {
+                        kind: TcpMessageKind::UserStats,
+                        source,
+                    })?
+            }
+            TcpMessageKind::UserList => {
+                crate::proto::mumble::UserList::decode(envelope.payload.as_slice())
+                    .map(MumbleMessage::UserList)
+                    .map_err(|source| MessageDecodeError::Decode {
+                        kind: TcpMessageKind::UserList,
+                        source,
+                    })?
+            }
             TcpMessageKind::SuggestConfig => {
                 crate::proto::mumble::SuggestConfig::decode(envelope.payload.as_slice())
                     .map(MumbleMessage::SuggestConfig)
@@ -625,6 +729,56 @@ impl crate::proto::mumble::PluginDataTransmission {
 mod tests {
     use super::*;
     use tokio::io::{duplex, AsyncWriteExt};
+
+    #[test]
+    fn extension_presence() {
+        use crate::proto::mumble::{user_stats::RollingStats, UserStats};
+        for code in [NO_NEW_CONNECTIONS, 12345] {
+            let msg = MumbleMessage::Reject(Reject {
+                r#type: Some(code),
+                reason: None,
+            });
+            assert!(
+                matches!(MumbleMessage::try_from(msg.encode().unwrap()).unwrap(),MumbleMessage::Reject(r) if r.r#type==Some(code))
+            );
+        }
+        let baseline = UserRemove {
+            session: 7,
+            ban: Some(true),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert_eq!(
+            BanSelectors::decode(&baseline[..]).unwrap(),
+            BanSelectors::default()
+        );
+        let selectors = BanSelectors {
+            ban_ip: Some(false),
+            ban_certificate: Some(true),
+        };
+        let request = selectors.request(7, None).unwrap().encode().unwrap();
+        assert_eq!(UserRemove::decode(&request.payload[..]).unwrap().ban, None);
+        assert_eq!(
+            BanSelectors::decode(&request.payload[..]).unwrap(),
+            selectors
+        );
+        for rolling_stats in [
+            None,
+            Some(RollingStats {
+                time_window: Some(30),
+                from_client: Some(Default::default()),
+                ..Default::default()
+            }),
+        ] {
+            let msg = MumbleMessage::UserStats(UserStats {
+                rolling_stats,
+                ..Default::default()
+            });
+            assert!(
+                matches!(MumbleMessage::try_from(msg.encode().unwrap()).unwrap(),MumbleMessage::UserStats(stats) if stats.rolling_stats==rolling_stats)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn both_decoders_and_writer_enforce_payload_boundary() {

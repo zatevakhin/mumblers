@@ -54,6 +54,12 @@ in {
       '';
     };
 
+    privateConfigFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Absolute runtime path to a private TOML file outside the Nix store. Replaces settings; provision TLS files separately.";
+    };
+
     settings = lib.mkOption {
       type = lib.types.attrs;
       default = {
@@ -84,7 +90,15 @@ in {
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = cfg.generateSelfSignedCerts || ((cfg.settings ? certificate) && (cfg.settings ? private_key));
+        assertion = cfg.privateConfigFile == null || (lib.hasPrefix "/" cfg.privateConfigFile && !(lib.hasPrefix "/nix/store/" cfg.privateConfigFile) && !cfg.openFirewall);
+        message = "privateConfigFile requires an absolute runtime path and openFirewall = false";
+      }
+      {
+        assertion = !(cfg.settings ? password || cfg.settings ? groups || cfg.settings ? managed_directory);
+        message = "Use privateConfigFile for passwords, tokens and managed operation.";
+      }
+      {
+        assertion = cfg.privateConfigFile != null || cfg.generateSelfSignedCerts || ((cfg.settings ? certificate) && (cfg.settings ? private_key));
         message = "services.mumblersd: set services.mumblersd.settings.certificate and services.mumblersd.settings.private_key (or keep generateSelfSignedCerts = true).";
       }
     ];
@@ -100,22 +114,30 @@ in {
       wants = ["network-online.target"];
       wantedBy = ["multi-user.target"];
 
-      preStart = lib.mkBefore ''
-        set -euo pipefail
+      preStart = lib.mkBefore (
+        if cfg.privateConfigFile != null
+        then ''
+          ${pkgs.coreutils}/bin/install -m 0600 -T "$CREDENTIALS_DIRECTORY/config" "$STATE_DIRECTORY/mumblers.toml"
+        ''
+        else ''
+          set -euo pipefail
 
-        state_dir="$STATE_DIRECTORY"
-        mkdir -p "$state_dir"
+          state_dir="$STATE_DIRECTORY"
+          mkdir -p "$state_dir"
 
-        if ${lib.boolToString cfg.generateSelfSignedCerts}; then
-          if [ ! -f "$state_dir/${selfSignedCertPath}" ] || [ ! -f "$state_dir/${selfSignedKeyPath}" ]; then
-            ${cfg.package}/bin/mumblersd config --init --path "$state_dir/mumblers.toml" --force
+          if ${lib.boolToString cfg.generateSelfSignedCerts}; then
+            if [ ! -f "$state_dir/${selfSignedCertPath}" ] || [ ! -f "$state_dir/${selfSignedKeyPath}" ]; then
+              ${cfg.package}/bin/mumblersd config --init --path "$state_dir/mumblers.toml" --force
+            fi
           fi
-        fi
 
-        ${pkgs.coreutils}/bin/install -m 0600 -T ${generatedToml} "$state_dir/mumblers.toml"
-      '';
+          ${pkgs.coreutils}/bin/install -m 0600 -T ${generatedToml} "$state_dir/mumblers.toml"
+        ''
+      );
 
       serviceConfig = {
+        LoadCredential = lib.optional (cfg.privateConfigFile != null) "config:${cfg.privateConfigFile}";
+        StateDirectoryMode = "0700";
         Type = "simple";
         DynamicUser = true;
         StateDirectory = "mumblersd";

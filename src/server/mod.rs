@@ -1,6 +1,9 @@
 //! Minimal in-crate Mumble-compatible server scaffolding.
 
 mod config;
+mod managed;
+#[cfg(feature = "managed")]
+pub use managed::bootstrap;
 mod conn;
 mod state;
 mod udp;
@@ -215,7 +218,7 @@ impl MumbleServer {
         cfg.udp_bind_port = udp_port;
 
         cfg.bind_port = local_addr.port();
-        let state = Arc::new(ServerState::new(cfg)?);
+        let state = Arc::new(tokio::task::spawn_blocking(move || ServerState::new(cfg)).await??);
         state
             .ensure_udp_bound(&state.cfg.bind_host, udp_port)
             .await?;
@@ -237,7 +240,8 @@ impl MumbleServer {
 
         tokio::spawn(async move {
             let udp = state.udp.clone();
-            let result = Self::accept_loop(listener, self.tls, state, shutdown_rx).await;
+            let result = Self::accept_loop(listener, self.tls, state.clone(), shutdown_rx).await;
+            let result = result.and(state.close_storage().await);
             // An action may retain the shared state beyond the accept loop.
             udp.lock().await.take();
             done.send_replace(Some(result));

@@ -1,3 +1,9 @@
+mod acl;
+pub(super) mod diagnostics;
+mod live;
+pub(super) mod moderation;
+#[cfg(feature = "managed")]
+mod persistence;
 use super::config::{DEFAULT_RIGHTS, ENTER, LISTEN, SPEAK};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -212,12 +218,15 @@ struct Traffic {
 #[derive(Debug, Default)]
 struct InnerState {
     next_session: SessionId,
+    store: Option<super::managed::Store>,
+    certificates: HashMap<u32, Vec<u8>>,
+    fingerprints: HashMap<u32, String>,
     bots: HashSet<SessionId>,
     users: HashMap<SessionId, UserInfo>,
     user_names: HashMap<String, SessionId>,
     pending: Vec<std::sync::Weak<Reservation>>,
     conns: HashMap<SessionId, mpsc::Sender<MumbleMessage>>,
-    stalled: HashMap<SessionId, tokio::sync::oneshot::Sender<()>>,
+    stalled: HashMap<SessionId, tokio::sync::oneshot::Sender<bool>>,
     crypt: HashMap<SessionId, UdpCrypt>,
     groups: HashMap<SessionId, HashSet<String>>,
     listeners: HashMap<SessionId, HashMap<u32, f32>>,
@@ -227,12 +236,19 @@ struct InnerState {
     udp_pair_by_addr: HashMap<SocketAddr, SessionId>,
     crypt_states: HashMap<SessionId, Arc<tokio::sync::Mutex<CryptStateOcb2>>>,
     voice_route: HashMap<SessionId, VoiceRoute>,
+    connections: HashMap<u32, diagnostics::ConnectionInfo>,
     voice_stats: HashMap<SessionId, VoiceStats>,
     traffic: HashMap<SessionId, Traffic>,
     last_resync_request: HashMap<SessionId, Instant>,
     /// Per-session voice target storage: session -> (target_id -> targets).
     voice_targets: HashMap<SessionId, HashMap<u32, Vec<VoiceTargetEntry>>>,
     channels: HashMap<u32, ChannelInfo>,
+    policy: crate::proto::mumble::ServerConfig,
+    temporary: HashSet<u32>,
+    next_room: u32,
+    links: Vec<[u32; 2]>,
+    rules: Vec<(u32, super::PermissionRule)>,
+    acls: HashMap<u32, crate::proto::mumble::Acl>,
     channel_name_idx: HashMap<String, u32>,
     channel_members: HashMap<u32, HashSet<SessionId>>,
     default_channel: u32,
@@ -257,35 +273,74 @@ pub struct ServerState {
 impl ServerState {
     pub fn new(cfg: ServerConfig) -> Result<Self, String> {
         let (channels, name_idx, members, default_channel) = build_channels(&cfg)?;
+        if cfg
+            .links
+            .iter()
+            .flatten()
+            .chain(cfg.permissions.iter().map(|r| &r.channel))
+            .any(|name| !name_idx.contains_key(name))
+        {
+            return Err("unknown channel reference".into());
+        }
+        let mut initial = InnerState {
+            next_session: 1,
+            store: None,
+            certificates: HashMap::new(),
+            fingerprints: HashMap::new(),
+            bots: HashSet::new(),
+            users: HashMap::new(),
+            user_names: HashMap::new(),
+            pending: Vec::new(),
+            conns: HashMap::new(),
+            stalled: HashMap::new(),
+            crypt: HashMap::new(),
+            groups: HashMap::new(),
+            listeners: HashMap::new(),
+            plugin_contexts: HashMap::new(),
+            peers: HashMap::new(),
+            udp_pair: HashMap::new(),
+            udp_pair_by_addr: HashMap::new(),
+            crypt_states: HashMap::new(),
+            voice_route: HashMap::new(),
+            connections: HashMap::new(),
+            voice_stats: HashMap::new(),
+            traffic: HashMap::new(),
+            last_resync_request: HashMap::new(),
+            voice_targets: HashMap::new(),
+            channels,
+            policy: cfg.policy(),
+            temporary: HashSet::new(),
+            next_room: cfg.channels.len() as u32 + 1,
+            links: cfg
+                .links
+                .iter()
+                .map(|[a, b]| {
+                    let mut edge = [name_idx[a], name_idx[b]];
+                    edge.sort();
+                    edge
+                })
+                .collect(),
+            acls: HashMap::new(),
+            rules: cfg
+                .permissions
+                .iter()
+                .map(|r| (name_idx[&r.channel], r.clone()))
+                .collect(),
+            channel_name_idx: name_idx,
+            channel_members: members,
+            default_channel,
+        };
+        if let Some(dir) = &cfg.managed_directory {
+            #[cfg(feature = "managed")]
+            let store = super::managed::Store::open(dir, |data| initial.seed_or_restore(data));
+            #[cfg(not(feature = "managed"))]
+            let store = super::managed::Store::open(dir);
+            initial.store = Some(store.map_err(|e| format!("managed directory unavailable: {e}"))?);
+        }
         Ok(Self {
             roster: Default::default(),
             actions: Default::default(),
-            inner: Arc::new(RwLock::new(InnerState {
-                next_session: 1,
-                bots: HashSet::new(),
-                users: HashMap::new(),
-                user_names: HashMap::new(),
-                pending: Vec::new(),
-                conns: HashMap::new(),
-                stalled: HashMap::new(),
-                crypt: HashMap::new(),
-                groups: HashMap::new(),
-                listeners: HashMap::new(),
-                plugin_contexts: HashMap::new(),
-                peers: HashMap::new(),
-                udp_pair: HashMap::new(),
-                udp_pair_by_addr: HashMap::new(),
-                crypt_states: HashMap::new(),
-                voice_route: HashMap::new(),
-                voice_stats: HashMap::new(),
-                traffic: HashMap::new(),
-                last_resync_request: HashMap::new(),
-                voice_targets: HashMap::new(),
-                channels,
-                channel_name_idx: name_idx,
-                channel_members: members,
-                default_channel,
-            })),
+            inner: Arc::new(RwLock::new(initial)),
             cfg,
             udp: Arc::new(tokio::sync::Mutex::new(None)),
         })
@@ -313,7 +368,7 @@ impl ServerState {
             }
             _ => return,
         };
-        let mask = self.mask(&g, room, g.groups.get(&caller));
+        let mask = self.session_mask(&g, room, caller);
         if action.info.context.unwrap_or_default() & context != 0
             && mask & 2 != 0
             && mask & action.required == action.required
@@ -348,7 +403,15 @@ impl ServerState {
     pub async fn channels_snapshot(&self) -> Vec<ChannelInfo> {
         let g = self.inner.read().await;
         let mut chans: Vec<_> = g.channels.values().cloned().collect();
-        chans.sort_by_key(|c| c.id);
+        chans.sort_by_key(|c| {
+            let mut depth = 0;
+            let mut current = c;
+            while let Some(parent) = current.parent {
+                depth += 1;
+                current = &g.channels[&parent];
+            }
+            (depth, c.id)
+        });
         chans
     }
 
@@ -361,13 +424,27 @@ impl ServerState {
             .collect()
     }
 
-    fn mask(&self, g: &InnerState, channel: u32, groups: Option<&HashSet<String>>) -> u32 {
+    fn session_mask(&self, g: &InnerState, channel: u32, session: u32) -> u32 {
+        self.mask(
+            g,
+            channel,
+            g.groups.get(&session),
+            g.users.get(&session).and_then(|u| u.user_id),
+        )
+    }
+    fn mask(
+        &self,
+        g: &InnerState,
+        channel: u32,
+        groups: Option<&HashSet<String>>,
+        user: Option<u32>,
+    ) -> u32 {
         let Some(room) = g.channels.get(&channel) else {
             return 0;
         };
         let mut mask = DEFAULT_RIGHTS;
-        for rule in &self.cfg.permissions {
-            if g.channel_name_idx.get(&rule.channel) == Some(&channel)
+        for (id, rule) in &g.rules {
+            if *id == channel
                 && rule
                     .group
                     .as_ref()
@@ -376,6 +453,11 @@ impl ServerState {
                 mask = (mask | rule.allow) & !rule.deny;
             }
         }
+        mask = if user == Some(0) {
+            DEFAULT_RIGHTS | 1 | super::MOVE | super::MODERATE | 0xf0000
+        } else {
+            g.acl_mask(channel, user, mask)
+        };
         if room.no_enter {
             mask &= !ENTER;
         }
@@ -389,13 +471,21 @@ impl ServerState {
     }
 
     pub(super) async fn rights(&self, channel: u32, groups: Option<&HashSet<String>>) -> u32 {
-        self.mask(&*self.inner.read().await, channel, groups)
+        self.mask(&*self.inner.read().await, channel, groups, None)
+    }
+    pub(super) async fn login_rights(&self, id: u32, a: &Admission) -> u32 {
+        self.mask(
+            &*self.inner.read().await,
+            id,
+            Some(&a.groups),
+            a.user.user_id,
+        )
     }
     pub async fn permissions(&self, session: u32, channel: u32) -> Option<u32> {
         let g = self.inner.read().await;
         g.users.get(&session)?;
         g.channels.get(&channel)?;
-        Some(self.mask(&g, channel, g.groups.get(&session)))
+        Some(self.session_mask(&g, channel, session))
     }
     pub(super) async fn replace_tokens(&self, session: u32, tokens: &[String]) -> HashSet<String> {
         let groups = self.resolve_groups(tokens);
@@ -404,7 +494,7 @@ impl ServerState {
         let mut removed = Vec::new();
         if let Some(mut rooms) = g.listeners.remove(&session) {
             rooms.retain(|&room, _| {
-                let keep = self.mask(&g, room, Some(&groups)) & LISTEN != 0;
+                let keep = self.session_mask(&g, room, session) & LISTEN != 0;
                 if !keep {
                     removed.push(room);
                 }
@@ -427,10 +517,40 @@ impl ServerState {
         groups
     }
 
+    pub(super) async fn authenticate(
+        &self,
+        auth: &crate::proto::mumble::Authenticate,
+        cert: &[u8],
+    ) -> Result<Option<super::managed::Account>, crate::proto::mumble::reject::RejectType> {
+        let account = self.inner.read().await.store.as_ref().and_then(|store| {
+            store
+                .data
+                .find(auth.username.as_deref().unwrap_or_default().trim())
+                .cloned()
+        });
+        if let Some(a) = &account {
+            a.verify(auth.password.as_deref(), cert).await?;
+        } else if self.cfg.password.is_some()
+            && self.cfg.password.as_deref() != auth.password.as_deref()
+        {
+            return Err(crate::proto::mumble::reject::RejectType::WrongServerPw);
+        }
+        Ok(account)
+    }
+
+    #[cfg(test)]
     pub(super) async fn reserve(
         &self,
         requested: &str,
         tokens: &[String],
+    ) -> Result<Admission, (crate::proto::mumble::reject::RejectType, &'static str)> {
+        self.reserve_account(requested, tokens, None).await
+    }
+    pub(super) async fn reserve_account(
+        &self,
+        requested: &str,
+        tokens: &[String],
+        account: Option<&super::managed::Account>,
     ) -> Result<Admission, (crate::proto::mumble::reject::RejectType, &'static str)> {
         use crate::proto::mumble::reject::RejectType::{
             InvalidUsername, ServerFull, UsernameInUse,
@@ -457,18 +577,20 @@ impl ServerState {
             return Err((UsernameInUse, "Username already in use"));
         }
         let full = (ServerFull, "Server is full");
-        if self
-            .cfg
+        if g.policy
             .max_users
             .is_some_and(|max| g.users.len() + pending.len() >= max as usize)
         {
             return Err(full);
         }
-        let channel = [g.default_channel, 0]
+        let channel = account
+            .and_then(|a| a.last_channel)
             .into_iter()
+            .chain([g.default_channel, 0])
+            .filter(|id| g.channels.contains_key(id))
             .find(|id| {
                 let room = &g.channels[id];
-                self.mask(&g, *id, Some(&groups)) & ENTER != 0
+                self.mask(&g, *id, Some(&groups), account.map(|a| a.id)) & ENTER != 0
                     && room.max_users.is_none_or(|max| {
                         g.channel_members[id].len()
                             + pending.iter().filter(|r| r.channel == *id).count()
@@ -479,7 +601,11 @@ impl ServerState {
         let session = g.next_session;
         let name = if requested.is_empty() {
             let mut n = session;
-            while taken(&format!("Guest{n}")) {
+            while taken(&format!("Guest{n}"))
+                || g.store
+                    .as_ref()
+                    .is_some_and(|s| s.data.find(&format!("Guest{n}")).is_some())
+            {
                 n = n.checked_add(1).ok_or(full)?;
             }
             format!("Guest{n}")
@@ -494,6 +620,12 @@ impl ServerState {
         g.pending.push(Arc::downgrade(&reservation));
         let mut user = UserInfo::new(session, channel);
         user.name = Some(name);
+        if let Some(a) = account {
+            user.name = Some(a.name.clone());
+            user.user_id = Some(a.id);
+            user.comment = a.comment.clone();
+            user.texture = a.texture.clone();
+        }
         Ok(Admission {
             user,
             _reservation: reservation,
@@ -501,19 +633,234 @@ impl ServerState {
         })
     }
 
+    // Callers serialize management edits with the roster cut; release the data
+    // lock during I/O so voice, text, pings and reads see the prior snapshot.
+    async fn persist<'a>(
+        &'a self,
+        g: tokio::sync::RwLockWriteGuard<'a, InnerState>,
+        next: super::managed::Directory,
+    ) -> Option<tokio::sync::RwLockWriteGuard<'a, InnerState>> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let writer = g.store.as_ref()?.writer.clone();
+        drop(g);
+        writer.send((next, reply)).ok()?;
+        let committed = rx.await.ok()?.ok()?;
+        let mut g = self.inner.write().await;
+        g.store.as_mut()?.data = committed;
+        Some(g)
+    }
+    pub(super) async fn close_storage(&self) -> Result<(), String> {
+        let store = self.inner.write().await.store.take();
+        if let Some(store) = store {
+            drop(store.writer);
+            store.closed.await.map_err(|_| "storage worker stopped")?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn confirm_login(
+        &self,
+        admission: &Admission,
+        account: Option<&super::managed::Account>,
+    ) -> bool {
+        let mut g = self.inner.write().await;
+
+        let Some(store) = g.store.as_mut() else {
+            return true;
+        };
+        let user = &admission.user;
+        if store.data.find(user.name.as_deref().unwrap_or_default()) != account {
+            return false;
+        }
+        let mut next = store.data.clone();
+
+        if let Some(a) = user.user_id.and_then(|id| next.by_id(id)) {
+            a.last_channel = Some(user.channel_id);
+            a.seen = Some(super::managed::now());
+        }
+        self.persist(g, next).await.is_some()
+    }
+
+    pub(super) async fn save_profile(
+        &self,
+        user: &UserInfo,
+        change: &crate::proto::mumble::UserState,
+    ) -> bool {
+        let Some(id) = user.user_id else { return true };
+        if change.comment.is_none() && change.texture.is_none() {
+            return true;
+        }
+        let mut g = self.inner.write().await;
+        let Some(store) = g.store.as_mut() else {
+            return false;
+        };
+        let mut next = store.data.clone();
+        let Some(a) = next.by_id(id) else {
+            return false;
+        };
+        if change.comment.is_some() {
+            a.comment.clone_from(&change.comment);
+        }
+        if change.texture.is_some() {
+            a.texture.clone_from(&change.texture);
+        }
+        self.persist(g, next).await.is_some()
+    }
+    pub(super) async fn directory(&self, caller: u32, request: MumbleMessage) -> Option<()> {
+        use crate::proto::mumble::{user_list::User, QueryUsers, UserState};
+        let mut g = self.inner.write().await;
+        if g.users.get(&caller)?.user_id != Some(0) {
+            return None;
+        }
+        let data = &g.store.as_ref()?.data;
+        let mut changes = Vec::new();
+        let response = match request {
+            MumbleMessage::QueryUsers(query) => {
+                let mut out = QueryUsers::default();
+                for a in query
+                    .ids
+                    .iter()
+                    .filter_map(|id| data.accounts.iter().find(|a| a.id == *id).map(Arc::as_ref))
+                    .chain(query.names.iter().filter_map(|name| data.find(name)))
+                {
+                    out.ids.push(a.id);
+                    out.names.push(a.name.clone());
+                }
+                Some(MumbleMessage::QueryUsers(out))
+            }
+            MumbleMessage::UserList(mut list) if list.users.is_empty() => {
+                list.users = data
+                    .accounts
+                    .iter()
+                    .map(|a| User {
+                        user_id: a.id,
+                        name: Some(a.name.clone()),
+                        last_channel: a.last_channel,
+                        last_seen: a.seen.clone(),
+                    })
+                    .collect();
+                Some(MumbleMessage::UserList(list))
+            }
+            MumbleMessage::UserList(list) => {
+                // Validate the entire batch before publishing either disk or roster state.
+                let mut next = data.clone();
+                let mut touched = HashSet::new();
+                for edit in list.users {
+                    let id = edit.user_id;
+                    if id == 0 || !touched.insert(id) {
+                        return None;
+                    }
+                    let index = next.accounts.iter().position(|a| a.id == id)?;
+                    let active = g.users.values().find(|u| u.user_id == Some(id));
+                    if let Some(name) = &edit.name {
+                        if name.trim() != name
+                            || name.is_empty()
+                            || name.chars().any(char::is_control)
+                            || next.find(name).is_some_and(|a| a.id != id)
+                            || g.user_names
+                                .get(&name.to_ascii_lowercase())
+                                .is_some_and(|s| Some(*s) != active.map(|u| u.session))
+                            || g.pending
+                                .iter()
+                                .filter_map(std::sync::Weak::upgrade)
+                                .any(|p| p.name.eq_ignore_ascii_case(name))
+                        {
+                            return None;
+                        }
+                        Arc::make_mut(&mut next.accounts[index]).name = name.clone();
+                    } else {
+                        next.accounts.remove(index);
+                    }
+                    if let Some(u) = active {
+                        changes.push(UserState {
+                            actor: Some(caller),
+                            session: Some(u.session),
+                            user_id: Some(if edit.name.is_some() { id } else { u32::MAX }),
+                            name: edit.name,
+                            ..Default::default()
+                        });
+                    }
+                }
+                g = self.persist(g, next).await?;
+                for change in &changes {
+                    let session = change.session?;
+                    let user = g.users.get_mut(&session)?;
+                    if let Some(new) = &change.name {
+                        let old = user.name.replace(new.clone())?;
+                        g.user_names.remove(&old.to_ascii_lowercase());
+                        g.user_names.insert(new.to_ascii_lowercase(), session);
+                    } else {
+                        user.user_id = None;
+                    }
+                }
+                None
+            }
+            _ => return None,
+        };
+        drop(g);
+        if let Some(msg) = response {
+            self.send_to(caller, msg).await;
+        }
+        let invalidate = !changes.is_empty();
+        for change in changes {
+            self.broadcast_except(0, MumbleMessage::UserState(change))
+                .await;
+        }
+        if invalidate {
+            self.invalidate().await;
+        }
+        Some(())
+    }
+
+    pub(super) async fn register(&self, caller: u32, id: u32) -> Option<u32> {
+        let mut g = self.inner.write().await;
+        if g.users.get(&caller)?.user_id != Some(0) {
+            return None;
+        }
+        let user = g.users.get(&id)?;
+        if user.user_id.is_some() {
+            return None;
+        }
+        let cert = g.certificates.get(&id)?.clone();
+        let mut next = g.store.as_ref()?.data.clone();
+        if next.accounts.iter().any(|a| a.cert == cert) {
+            return None;
+        }
+        let assigned = next.next_id;
+        next.next_id = assigned.checked_add(1)?;
+        let mut account = super::managed::Account::member(assigned, user.name.clone()?, cert);
+        account.last_channel = (!g.temporary.contains(&user.channel_id)).then_some(user.channel_id);
+        account.seen = Some(super::managed::now());
+        account.comment = user.comment.clone();
+        account.texture = user.texture.clone();
+        next.accounts.push(Arc::new(account));
+        g = self.persist(g, next).await?;
+        g.users.get_mut(&id)?.user_id = Some(assigned);
+        Some(assigned)
+    }
+
     pub(super) async fn admit(
         &self,
         admission: Admission,
         peer: IpAddr,
         crypt: UdpCrypt,
-        bot: bool,
+        info: diagnostics::ConnectionInfo,
+        fingerprint: Option<String>,
+        cert: Vec<u8>,
     ) {
         let mut g = self.inner.write().await;
         let session = admission.user.session;
-        if bot {
+        if !cert.is_empty() {
+            g.certificates.insert(session, cert);
+        }
+        if info.bot {
             g.bots.insert(session);
         }
+        g.connections.insert(session, info);
         g.groups.insert(session, admission.groups);
+        if let Some(fp) = fingerprint {
+            g.fingerprints.insert(session, fp);
+        }
         g.peers.insert(session, peer.to_canonical());
         let mut live = CryptStateOcb2::new();
         live.set_key(&crypt.key, &crypt.server_nonce, &crypt.client_nonce);
@@ -585,16 +932,21 @@ impl ServerState {
         g.groups.remove(&session);
         g.plugin_contexts.remove(&session);
         g.bots.remove(&session);
+        g.certificates.remove(&session);
         g.peers.remove(&session);
+        g.fingerprints.remove(&session);
         if let Some(addr) = g.udp_pair.remove(&session) {
             g.udp_pair_by_addr.remove(&addr);
         }
         g.crypt_states.remove(&session);
         g.voice_route.remove(&session);
+        g.connections.remove(&session);
         g.voice_stats.remove(&session);
         g.traffic.remove(&session);
         g.last_resync_request.remove(&session);
         g.voice_targets.remove(&session);
+        drop(g);
+        self.expire_rooms().await;
     }
 
     pub async fn user_count(&self) -> usize {
@@ -646,7 +998,7 @@ impl ServerState {
             rooms.remove(room);
         }
         for &room in &delta.listening_channel_add {
-            if self.mask(&g, room, g.groups.get(&id)) & LISTEN == 0
+            if self.session_mask(&g, room, id) & LISTEN == 0
                 || delta.listening_channel_remove.contains(&room)
             {
                 return Err(denied(Some(room), DenyType::Permission));
@@ -697,7 +1049,7 @@ impl ServerState {
         &self,
         session: u32,
         tx: mpsc::Sender<MumbleMessage>,
-    ) -> tokio::sync::oneshot::Receiver<()> {
+    ) -> tokio::sync::oneshot::Receiver<bool> {
         let (stop, rx) = tokio::sync::oneshot::channel();
         let mut g = self.inner.write().await;
         g.stalled.insert(session, stop);
@@ -750,7 +1102,7 @@ impl ServerState {
             Err(_) => {
                 g.conns.remove(&session);
                 if let Some(stop) = g.stalled.remove(&session) {
-                    let _ = stop.send(());
+                    let _ = stop.send(false);
                 }
                 false
             }
@@ -768,6 +1120,7 @@ impl ServerState {
         session: SessionId,
         channel_id: u32,
     ) -> Result<UserInfo, ChannelError> {
+        let _cut = self.roster.lock().await;
         self.move_with_tokens(session, channel_id, &[]).await
     }
     pub(super) async fn move_with_tokens(
@@ -797,7 +1150,7 @@ impl ServerState {
         if let Some(persistent) = g.groups.get(&session) {
             groups.extend(persistent.iter().cloned());
         }
-        if self.mask(&g, channel_id, Some(&groups)) & ENTER == 0 {
+        if self.mask(&g, channel_id, Some(&groups), g.users[&session].user_id) & ENTER == 0 {
             return Err(ChannelError::NoEnter(channel.name));
         }
 
@@ -818,6 +1171,22 @@ impl ServerState {
             }
         }
 
+        if let Some(id) = g.users[&session]
+            .user_id
+            .filter(|_| !g.temporary.contains(&channel_id))
+        {
+            if let Some(store) = g.store.as_mut() {
+                let mut next = store.data.clone();
+                if let Some(a) = next.by_id(id) {
+                    a.last_channel = Some(channel_id);
+                    g = self
+                        .persist(g, next)
+                        .await
+                        .ok_or(())
+                        .map_err(|_| ChannelError::NoEnter(channel.name.clone()))?;
+                }
+            }
+        }
         let updated = {
             let user = g
                 .users
@@ -1100,7 +1469,7 @@ impl ServerState {
         let Some(user) = g.users.get(&session) else {
             return false;
         };
-        self.mask(&g, user.channel_id, g.groups.get(&session)) & SPEAK != 0
+        self.session_mask(&g, user.channel_id, session) & SPEAK != 0
             && !user.mute
             && !user.self_mute
             && !user.deaf
@@ -1119,7 +1488,7 @@ impl ServerState {
         let g = self.inner.read().await;
         g.users.get(&session).is_some_and(|u| {
             // Subscription routes already checked LISTEN in the subscribed room.
-            (subscription || self.mask(&g, u.channel_id, g.groups.get(&session)) & LISTEN != 0)
+            (subscription || self.session_mask(&g, u.channel_id, session) & LISTEN != 0)
                 && !u.deaf
                 && !u.self_deaf
                 && g.channels
@@ -1134,7 +1503,7 @@ impl ServerState {
         let Some(sender) = g.users.get(&from) else {
             return;
         };
-        let allowed = |id| self.mask(&g, id, g.groups.get(&from)) & super::TEXT != 0;
+        let allowed = |id| self.session_mask(&g, id, from) & super::TEXT != 0;
         let mut denied = HashSet::new();
         let mut recipients = HashSet::new();
         let mut rooms = HashSet::new();
@@ -1187,7 +1556,7 @@ impl ServerState {
                 || g.listeners.get(&id).is_some_and(|set| {
                     set.keys()
                         .filter(|room| rooms.contains(room))
-                        .any(|&room| self.mask(&g, room, g.groups.get(&id)) & LISTEN != 0)
+                        .any(|&room| self.session_mask(&g, room, id) & LISTEN != 0)
                 })
             {
                 recipients.insert(id);
@@ -1298,7 +1667,7 @@ impl ServerState {
             return routes;
         };
         let right = if target == 0 { SPEAK } else { super::WHISPER };
-        let allowed = |room| self.mask(&g, room, g.groups.get(&sender)) & right != 0;
+        let allowed = |room| self.session_mask(&g, room, sender) & right != 0;
         for entry in entries {
             for id in &entry.session {
                 if g.users.get(id).is_some_and(|user| allowed(user.channel_id)) {
@@ -1318,7 +1687,7 @@ impl ServerState {
                 })
             };
             while let Some(room) = rooms.pop() {
-                let rights = self.mask(&g, room, g.groups.get(&sender));
+                let rights = self.session_mask(&g, room, sender);
                 if !seen.insert(room) || rights & 2 == 0 {
                     continue;
                 }
@@ -1336,15 +1705,11 @@ impl ServerState {
                     continue;
                 }
                 if entry.links.unwrap_or(false) {
-                    for [a, b] in &self.cfg.links {
-                        if let (Some(&left), Some(&right)) =
-                            (g.channel_name_idx.get(a), g.channel_name_idx.get(b))
-                        {
-                            if left == room {
-                                rooms.push(right);
-                            } else if right == room {
-                                rooms.push(left);
-                            }
+                    for &[left, right] in &g.links {
+                        if left == room {
+                            rooms.push(right);
+                        } else if right == room {
+                            rooms.push(left);
                         }
                     }
                 }
@@ -1357,7 +1722,7 @@ impl ServerState {
                 }
                 for (&id, subscriptions) in &g.listeners {
                     if let Some(&gain) = subscriptions.get(&room) {
-                        if selected(&id) && self.mask(&g, room, g.groups.get(&id)) & LISTEN != 0 {
+                        if selected(&id) && self.session_mask(&g, room, id) & LISTEN != 0 {
                             routes.entry(id).or_insert((3, gain));
                         }
                     }

@@ -232,7 +232,7 @@ async fn daemon_service_stop_and_restart() {
         .local_addr()
         .unwrap();
     let password = format!("{:x}", rand::random::<u128>());
-    let config=format!("bind_port={}\nudp_bind_port=0\ncertificate='local.crt'\nprivate_key='local.key'\npassword='{password}'\ndefault_channel='Lobby'\n[[channels]]\nname='Lobby'\n[[permissions]]\nchannel='Lobby'\ndeny=1024\n",addr.port());
+    let config=format!("bind_port={}\nudp_bind_port=0\ncertificate='local.crt'\nprivate_key='local.key'\npassword='{password}'\ndefault_channel='Lobby'\n[[channels]]\nname='Lobby'\n[[permissions]]\nchannel='Lobby'\ndeny=512\n",addr.port());
     let path = root.join("mumblers.toml");
     fs::write(&path, &config).unwrap();
     let start = || {
@@ -276,7 +276,7 @@ async fn daemon_service_stop_and_restart() {
         assert_eq!(state.user_channel(state.session_id.unwrap()), Some(1));
         let mut events = c.subscribe_events();
         c.query_permissions(1).await.unwrap();
-        common::wait_for_event(&mut events,limit,|e|matches!(e,mumblers::MumbleEvent::PermissionQuery(q) if q.channel_id==Some(1)&&q.permissions.unwrap()&1024==0)).await.unwrap();
+        common::wait_for_event(&mut events,limit,|e|matches!(e,mumblers::MumbleEvent::PermissionQuery(q) if q.channel_id==Some(1)&&q.permissions.unwrap()&512==0)).await.unwrap();
         assert!(Command::new("kill")
             .args(["-TERM", &child.0.id().to_string()])
             .status()
