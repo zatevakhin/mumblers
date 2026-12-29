@@ -1936,12 +1936,13 @@ fn create_tls_connector(cfg: &ConnectionConfig) -> Result<TlsConnector, MumbleEr
 
 #[cfg(not(target_arch = "wasm32"))]
 fn load_root_certificates() -> Result<rustls::RootCertStore, MumbleError> {
-    let certificates = rustls_native_certs::load_native_certs().map_err(|err| {
-        MumbleError::InvalidConfig(format!(
-            "failed to load native TLS root certificates: {err}"
-        ))
-    })?;
-    root_store_from_certificates(certificates)
+    let roots = rustls_native_certs::load_native_certs();
+    if !roots.errors.is_empty() {
+        return Err(MumbleError::InvalidConfig(
+            "failed to load native TLS root certificates".into(),
+        ));
+    }
+    root_store_from_certificates(roots.certs)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2291,7 +2292,7 @@ mod tests {
                 .get_ref()
                 .and_then(|source| source.downcast_ref::<rustls::Error>()),
             Some(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::NotValidForName
+                rustls::CertificateError::NotValidForNameContext { .. }
             ))
         ));
         let _ = server_task.await.expect("test TLS server task");

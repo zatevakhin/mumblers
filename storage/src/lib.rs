@@ -192,7 +192,7 @@ mod tests {
         }
         fn write(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
             if self.fail.load(Ordering::Relaxed) {
-                return Err(io::Error::other("injected write failure"));
+                return Err(io::Error::from(io::ErrorKind::StorageFull));
             }
             self.bytes.write(offset, bytes)
         }

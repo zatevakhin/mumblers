@@ -1,5 +1,6 @@
 use mumblers::server::{MumbleServer, ServerConfig};
 use rcgen::generate_simple_self_signed;
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivatePkcs8KeyDer};
 use std::sync::Arc;
 use tokio_rustls::rustls;
 
@@ -8,12 +9,10 @@ fn load_dev_tls(cfg: &ServerConfig) -> Arc<rustls::ServerConfig> {
     if let (Some(cert_path), Some(key_path)) = (&cfg.certificate, &cfg.private_key) {
         let cert_pem = std::fs::read(cert_path).expect("read cert");
         let key_pem = std::fs::read(key_path).expect("read key");
-        let mut cert_slice: &[u8] = &cert_pem;
-        let certs_iter = rustls_pemfile::certs(&mut cert_slice);
+        let certs_iter = CertificateDer::pem_slice_iter(&cert_pem);
         let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
             certs_iter.map(|r| r.unwrap()).collect();
-        let mut key_slice: &[u8] = &key_pem;
-        let keys_iter = rustls_pemfile::pkcs8_private_keys(&mut key_slice);
+        let keys_iter = PrivatePkcs8KeyDer::pem_slice_iter(&key_pem);
         let keys: Vec<_> = keys_iter.map(|r| r.unwrap()).collect();
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(keys[0].clone_key());
         let config = rustls::ServerConfig::builder()

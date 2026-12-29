@@ -22,7 +22,7 @@ use prost::Message;
 use rand::RngCore;
 
 const CONN_QUEUE_CAPACITY: usize = 256;
-const UDP_MSG_TYPE_AUDIO: u8 = 0;
+pub(super) const UDP_MSG_TYPE_AUDIO: u8 = 0;
 const UDP_MSG_TYPE_PING: u8 = 1;
 const UDP_RESYNC_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -37,6 +37,10 @@ impl std::fmt::Display for HandshakeRejected {
 
 impl std::error::Error for HandshakeRejected {}
 
+fn audit(operation: &'static str, accepted: bool) {
+    tracing::info!(target:"mumblers::audit",operation,accepted,"control decision");
+}
+
 pub(super) async fn handle_connection(
     sock: TcpStream,
     peer: SocketAddr,
@@ -46,16 +50,24 @@ pub(super) async fn handle_connection(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let handshake = async {
         let acceptor = TlsAcceptor::from(tls_cfg);
-        let mut tls = acceptor.accept(sock).await?;
-        tracing::info!(%peer, "tls accepted");
+        let Ok(mut tls) = acceptor.accept(sock).await else {
+            audit("tls", false);
+            return Ok(None);
+        };
 
         let version = crate::messages::local_version();
+        let mut handshake_control = super::limits::Control::default();
         let mut modern = false;
         let mut client_version = None;
         write_message(&mut tls, &MumbleMessage::Version(version)).await?;
 
         let session = loop {
             let env = read_envelope(&mut tls).await?;
+            if !handshake_control.allow(&_state.cfg, env.kind, std::time::Instant::now())
+                || env.kind == crate::messages::TcpMessageKind::UdpTunnel
+            {
+                return Ok(None);
+            }
             let parsed = MumbleMessage::try_from(env);
             if let Ok(ref msg) = parsed {
                 tracing::debug!(%peer, kind = message_name(msg), "server: handshake message received");
@@ -117,6 +129,7 @@ pub(super) async fn handle_connection(
     let Some((tls, (session, roster))) = admitted else {
         return Ok(());
     };
+    audit("authentication", true);
     if let Some(newcomer) = _state.user_info(session).await {
         _state
             .broadcast_except(session, MumbleMessage::UserState(newcomer.to_user_state()))
@@ -155,6 +168,7 @@ async fn read_session(
     let mut send_failure: Option<Box<dyn std::error::Error + Send + Sync>> = None;
     let idle_timeout = Duration::from_secs(u64::from(_state.cfg.idle_timeout_secs));
     let mut received = 0u32;
+    let mut control = super::limits::Control::default();
 
     loop {
         let env = match tokio::time::timeout(idle_timeout, read_envelope(&mut reader)).await {
@@ -195,6 +209,24 @@ async fn read_session(
             }
         };
 
+        if !control.frame(
+            &_state.cfg,
+            env.kind,
+            &env.payload,
+            std::time::Instant::now(),
+        ) {
+            _state
+                .send_to(
+                    session,
+                    MumbleMessage::PermissionDenied(PermissionDenied {
+                        session: Some(session),
+                        reason: Some("Control rate exceeded".into()),
+                        ..Default::default()
+                    }),
+                )
+                .await;
+            continue;
+        }
         received = received.saturating_add(1);
         if _state.cfg.managed_directory.is_some() {
             _state
@@ -428,6 +460,7 @@ async fn read_session(
                 } else {
                     None
                 };
+                audit("policy", result.is_some());
                 if result.is_none() {
                     _state
                         .send_to(
@@ -493,6 +526,7 @@ async fn read_session(
                     MumbleMessage::BanList(list) => (BAN, _state.ban_list(session, list).await),
                     _ => unreachable!(),
                 };
+                audit("moderation", result.is_some());
                 if result.is_none() {
                     _state
                         .send_to(
@@ -523,7 +557,9 @@ async fn read_session(
             Ok(MumbleMessage::Acl(msg)) => {
                 let _cut = _state.roster.lock().await;
                 let channel = msg.channel_id;
-                if _state.acl(session, msg).await.is_none() {
+                let accepted = _state.acl(session, msg).await.is_some();
+                audit("acl", accepted);
+                if !accepted {
                     _state
                         .send_to(
                             session,
@@ -540,7 +576,9 @@ async fn read_session(
             }
             Ok(msg @ (MumbleMessage::QueryUsers(_) | MumbleMessage::UserList(_))) => {
                 let _roster = _state.roster.lock().await;
-                if _state.directory(session, msg).await.is_none() {
+                let accepted = _state.directory(session, msg).await.is_some();
+                audit("directory", accepted);
+                if !accepted {
                     _state
                         .send_to(
                             session,
@@ -572,7 +610,9 @@ async fn read_session(
                             ..Default::default()
                         })
                 {
-                    if let Some(id) = _state.register(session, target_session).await {
+                    let result = _state.register(session, target_session).await;
+                    audit("registration", result.is_some());
+                    if let Some(id) = result {
                         _state
                             .broadcast_except(
                                 0,
@@ -904,7 +944,23 @@ async fn handle_authenticated(
     let account = match state.authenticate(&auth, &cert).await {
         Ok(a) => a,
         Err(code) => {
-            send_reject(tls, code, "Authentication refused").await?;
+            if matches!(
+                code,
+                RejectType::WrongUserPw | RejectType::WrongServerPw | RejectType::NoCertificate
+            ) {
+                state.admission.lock().unwrap().failure(
+                    &state.cfg,
+                    tls.get_ref().0.peer_addr()?.ip(),
+                    std::time::Instant::now(),
+                );
+            }
+            audit("authentication", false);
+            let reason = if code == RejectType::None && state.cfg.registered_only {
+                "Registration required; contact the server administrator."
+            } else {
+                "Authentication refused"
+            };
+            send_reject(tls, code, reason).await?;
             return Err(Box::new(HandshakeRejected));
         }
     };
@@ -1020,7 +1076,11 @@ async fn handle_authenticated(
         }
         snapshot = current;
     };
-    if !state.confirm_login(&admission, account.as_ref()).await {
+    let Some(roster) = state
+        .confirm_login(&admission, account.as_ref(), roster)
+        .await
+    else {
+        audit("account_store", false);
         send_reject(
             tls,
             RejectType::AuthenticatorFail,
@@ -1028,7 +1088,7 @@ async fn handle_authenticated(
         )
         .await?;
         return Err(Box::new(HandshakeRejected));
-    }
+    };
     for user in state.roster_states().await {
         write_message(tls, &MumbleMessage::UserState(user)).await?;
     }
@@ -1284,7 +1344,13 @@ async fn try_handle_unencrypted_ping(
     let Ok(request) = udp_proto::Ping::decode(&data[1..]) else {
         return Ok(false);
     };
-    if !request.request_extended_information {
+    if !request.request_extended_information
+        || !state
+            .discovery
+            .lock()
+            .unwrap()
+            .allow(&state.cfg, addr.ip(), std::time::Instant::now())
+    {
         return Ok(false);
     }
     let reply = udp_proto::Ping {
