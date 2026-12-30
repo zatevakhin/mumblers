@@ -33,7 +33,7 @@ async fn connect_when_env_provided() -> Result<(), Box<dyn std::error::Error>> {
     }
     config.accept_invalid_certs = read_env("MUMBLE_TEST_ACCEPT_INVALID_CERTS")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(true);
+        .unwrap_or(false);
 
     let mut connection = MumbleConnection::new(config);
     connection.connect().await?;

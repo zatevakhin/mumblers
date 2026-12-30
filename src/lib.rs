@@ -1,7 +1,10 @@
 //! High-level client primitives for interacting with a Mumble server.
 //!
 //! The crate is under active development; expect rapid iteration while we build out
-//! feature parity with the reference Python implementation.
+//! feature parity with the reference Python implementation. TLS certificate verification is
+//! enabled by default, using native roots on native targets and Web PKI roots on `wasm32`.
+//! Use `accept_invalid_certs(true)` only for an explicitly trusted development or self-signed
+//! server.
 //!
 //! ## Example
 //!
@@ -12,7 +15,6 @@
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let config = ConnectionConfig::builder("mumble.example")
 //!         .username("rust-bot")
-//!         .accept_invalid_certs(true)
 //!         .build();
 //!
 //!     let mut connection = MumbleConnection::new(config);

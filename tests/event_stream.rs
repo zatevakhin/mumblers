@@ -277,6 +277,32 @@ impl Drop for MockMumbleServer {
 }
 
 #[tokio::test]
+async fn secure_tls_rejects_self_signed_certificate() {
+    let server = MockMumbleServer::new().await;
+    let host_port: Vec<&str> = server.addr().split(':').collect();
+    let port = host_port[1].parse().unwrap();
+
+    let mut connection =
+        MumbleConnection::new(ConnectionConfig::builder("localhost").port(port).build());
+    assert!(connection.connect().await.is_err());
+}
+
+#[tokio::test]
+async fn explicit_insecure_tls_accepts_self_signed_certificate() {
+    let server = MockMumbleServer::new().await;
+    let host_port: Vec<&str> = server.addr().split(':').collect();
+    let port = host_port[1].parse().unwrap();
+
+    let config = ConnectionConfig::builder("localhost")
+        .port(port)
+        .accept_invalid_certs(true)
+        .build();
+    let mut connection = MumbleConnection::new(config);
+
+    connection.connect().await.unwrap();
+}
+
+#[tokio::test]
 async fn test_event_stream_version() {
     let server = MockMumbleServer::new().await;
     let host_port: Vec<&str> = server.addr().split(':').collect();

@@ -75,8 +75,9 @@ async fn tcp_reader_does_not_desync_on_partial_preamble() {
         // Second half: remainder of preamble + payload.
         tls.write_all(&bytes[3..]).await.unwrap();
 
-        // Keep connection alive.
-        let _ = mumblers::messages::read_envelope(&mut tls).await;
+        tls.flush().await.unwrap();
+        // Drain client writes until the receiver finishes.
+        while mumblers::messages::read_envelope(&mut tls).await.is_ok() {}
     });
 
     let cfg = ConnectionConfig::builder("127.0.0.1")

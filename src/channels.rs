@@ -148,11 +148,7 @@ impl Channels {
                 .get_childs(current.channel_id)
                 .into_iter()
                 .find(|c| c.name.as_deref() == Some(&name));
-            if let Some(child) = found {
-                current = child;
-            } else {
-                return None;
-            }
+            current = found?;
         }
         Some(current)
     }

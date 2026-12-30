@@ -325,7 +325,7 @@ mod resync_tests {
         let server_addr = server_socket.local_addr().unwrap();
 
         let params = Arc::new(UdpState {
-            key: [1u8; 16],
+            key: rand::random(),
             client_nonce: [2u8; 16],
             server_nonce: [3u8; 16],
         });

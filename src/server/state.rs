@@ -823,7 +823,7 @@ mod tests {
 
     fn test_crypt() -> UdpCrypt {
         UdpCrypt {
-            key: [1; 16],
+            key: rand::random(),
             server_nonce: [2; 16],
             client_nonce: [3; 16],
         }
@@ -942,7 +942,7 @@ mod tests {
         advance_crypt_directions(&state, session, crypt).await;
 
         let replacement = UdpCrypt {
-            key: [4; 16],
+            key: rand::random(),
             server_nonce: [5; 16],
             client_nonce: [6; 16],
         };

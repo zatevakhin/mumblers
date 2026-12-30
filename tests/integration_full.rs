@@ -42,12 +42,12 @@ async fn start_server() -> (u16, tokio::task::JoinHandle<()>) {
         ],
         ..Default::default()
     };
-    let port = 20000 + (rand::random::<u16>() % 30000);
-    cfg.bind_port = port;
-    cfg.udp_bind_port = 40000 + (rand::random::<u16>() % 20000);
+    cfg.bind_port = 0;
+    cfg.udp_bind_port = 0;
     let tls = make_tls();
     let server = MumbleServer::new(cfg, tls);
     let shutdown = server.serve().await.expect("server serve");
+    let port = shutdown.local_addr().port();
     let handle = tokio::spawn(async move {
         let _shutdown = shutdown;
         std::future::pending::<()>().await;

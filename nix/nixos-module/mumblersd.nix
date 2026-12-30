@@ -1,6 +1,9 @@
-{config, lib, pkgs, ...}:
-
-let
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}: let
   cfg = config.services.mumblersd;
   tomlFormat = pkgs.formats.toml {};
 
@@ -8,12 +11,17 @@ let
   selfSignedKeyPath = "certs/mumblers.key";
 
   effectiveCertificate =
-    if (cfg.settings ? certificate) then cfg.settings.certificate else selfSignedCertPath;
+    if (cfg.settings ? certificate)
+    then cfg.settings.certificate
+    else selfSignedCertPath;
 
   effectivePrivateKey =
-    if (cfg.settings ? private_key) then cfg.settings.private_key else selfSignedKeyPath;
+    if (cfg.settings ? private_key)
+    then cfg.settings.private_key
+    else selfSignedKeyPath;
 
-  effectiveSettings = cfg.settings
+  effectiveSettings =
+    cfg.settings
     // {
       certificate = effectiveCertificate;
       private_key = effectivePrivateKey;
@@ -82,8 +90,8 @@ in {
     ];
 
     networking.firewall = lib.mkIf cfg.openFirewall {
-      allowedTCPPorts = [ (cfg.settings.bind_port or 64738) ];
-      allowedUDPPorts = [ (cfg.settings.udp_bind_port or (cfg.settings.bind_port or 64738)) ];
+      allowedTCPPorts = [(cfg.settings.bind_port or 64738)];
+      allowedUDPPorts = [(cfg.settings.udp_bind_port or (cfg.settings.bind_port or 64738))];
     };
 
     systemd.services.mumblersd = {

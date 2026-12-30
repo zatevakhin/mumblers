@@ -1,8 +1,10 @@
 [package]
 name = "mumblers"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2021"
 license = "MIT"
+description = "Experimental async Rust client and server library for the Mumble protocol"
+repository = "https://github.com/zatevakhin/mumblers"
 
 [features]
 default = ["server-bin"]
@@ -28,6 +30,12 @@ toml = { version = "0.8", optional = true }
 rustls-pemfile = "2"
 clap = { version = "4", features = ["derive"] }
 rcgen = { version = "0.12", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rustls-native-certs = "0.7"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+webpki-roots = "0.26"
 
 [build-dependencies]
 prost-build = "0.14"

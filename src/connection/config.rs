@@ -37,7 +37,7 @@ pub struct ConnectionConfig {
     pub tls_server_name: Option<String>,
     /// Duration to wait for the initial TCP connection attempt.
     pub connect_timeout: Duration,
-    /// Allow invalid or self-signed TLS certificates (temporary development default).
+    /// Allow invalid or self-signed TLS certificates only for explicit development use.
     pub accept_invalid_certs: bool,
     /// Username presented to the server during authentication.
     pub username: String,
@@ -101,7 +101,7 @@ impl ConnectionConfig {
             port: port_override.unwrap_or(64738),
             tls_server_name: None,
             connect_timeout: Duration::from_secs(10),
-            accept_invalid_certs: true,
+            accept_invalid_certs: false,
             username: "mumble-rs".to_string(),
             password: None,
             tokens: Vec::new(),
@@ -152,7 +152,7 @@ impl ConnectionConfigBuilder {
         self
     }
 
-    /// Control whether invalid/self-signed certificates are accepted.
+    /// Explicitly allow invalid/self-signed certificates for development servers only.
     pub fn accept_invalid_certs(mut self, accept: bool) -> Self {
         self.config.accept_invalid_certs = accept;
         self
@@ -237,8 +237,8 @@ mod tests {
 
     #[test]
     fn normalize_ipv4_no_port() {
-        let (h, p) = normalize_host_and_port("192.168.1.1");
-        assert_eq!(h, "192.168.1.1");
+        let (h, p) = normalize_host_and_port("192.0.2.10");
+        assert_eq!(h, "192.0.2.10");
         assert_eq!(p, None);
     }
 
@@ -264,16 +264,33 @@ mod tests {
     }
 
     #[test]
+    fn connection_config_defaults_to_certificate_verification() {
+        assert!(!ConnectionConfig::new("mumble.example.com").accept_invalid_certs);
+    }
+
+    #[test]
+    fn connection_config_builder_can_explicitly_accept_invalid_certificates() {
+        let config = ConnectionConfig::builder("mumble.example.com")
+            .accept_invalid_certs(true)
+            .build();
+
+        assert!(config.accept_invalid_certs);
+    }
+
+    #[test]
     fn connection_config_builder_sets_fields() {
+        let password = format!("{:x}", rand::random::<u128>());
+        let first = format!("{:x}", rand::random::<u128>());
+        let second = format!("{:x}", rand::random::<u128>());
         let config = ConnectionConfig::builder("mumble.example.com")
             .port(12345)
             .tls_server_name("server.example.org")
             .connect_timeout(Duration::from_secs(30))
             .accept_invalid_certs(false)
             .username("bot")
-            .password("secret")
-            .token("alpha")
-            .token("beta")
+            .password(password.as_str())
+            .token(first.as_str())
+            .token(second.as_str())
             .client_type(ClientType::Regular)
             .enable_udp(true)
             .build();
@@ -287,8 +304,8 @@ mod tests {
         assert_eq!(config.connect_timeout, Duration::from_secs(30));
         assert!(!config.accept_invalid_certs);
         assert_eq!(config.username, "bot");
-        assert_eq!(config.password.as_deref(), Some("secret"));
-        assert_eq!(config.tokens, vec!["alpha", "beta"]);
+        assert_eq!(config.password.as_deref(), Some(password.as_str()));
+        assert_eq!(config.tokens, vec![first, second]);
         assert_eq!(config.client_type, ClientType::Regular);
         assert!(config.enable_udp);
     }

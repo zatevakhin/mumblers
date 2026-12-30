@@ -24,8 +24,8 @@ struct Args {
     #[arg(short = 'm', long)]
     message: String,
 
-    /// Accept invalid/self-signed TLS certs
-    #[arg(long, default_value_t = true)]
+    /// Accept invalid/self-signed TLS certs for development only
+    #[arg(long, default_value_t = false)]
     insecure: bool,
 }
 
