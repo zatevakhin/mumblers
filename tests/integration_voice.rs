@@ -1,7 +1,7 @@
 use mumblers::audio::{AudioHeader, VoicePacket};
 mod common;
 
-use common::{init_tracing, start_server_with_config, wait_for_event};
+use common::{init_tracing, start_server_with_config, voice_peer, wait_for_event};
 use mumblers::messages::MumbleMessage;
 use mumblers::proto::mumble::ServerSync;
 use mumblers::proto::mumble_udp;
@@ -793,5 +793,455 @@ async fn voice_whisper_to_channel() {
     if let Some(MumbleEvent::UdpAudio(recv)) = bob_audio {
         assert_eq!(recv.sender_session, Some(alice_session));
         assert_eq!(recv.opus_data, vec![55, 66, 77]);
+    }
+}
+
+#[path = "voice/link.rs"]
+mod link;
+use mumblers::state::VoiceRoute;
+
+fn frame(number: u64) -> VoicePacket {
+    VoicePacket {
+        header: AudioHeader::Target(0),
+        sender_session: None,
+        frame_number: number,
+        opus_data: vec![0xf8, 0xff, 0xfe],
+        positional_data: None,
+        volume_adjustment: None,
+        is_terminator: false,
+    }
+}
+
+async fn deliver(sender: &MumbleConnection, receiver: &MumbleConnection, n: u64) {
+    let id = sender.state().await.session_id;
+    let mut rx = receiver.subscribe_events();
+    sender.send_audio(frame(n)).await.unwrap();
+    let Some(MumbleEvent::UdpAudio(p)) = wait_for_event(&mut rx, Duration::from_secs(2), |e| {
+        matches!(e, MumbleEvent::UdpAudio(_))
+    })
+    .await
+    else {
+        panic!("missing frame {n}")
+    };
+    assert_eq!(p.sender_session, id);
+    assert_eq!(p.frame_number, n);
+    assert_eq!(p.opus_data, frame(n).opus_data);
+}
+
+#[tokio::test]
+async fn ordinary_voice_without_udp() {
+    let (a, b, _, _) = connect_pair_custom(false, false).await;
+    deliver(&a, &b, 10).await;
+    deliver(&b, &a, 11).await;
+    assert_eq!(b.state().await.received_voice_route, Some(VoiceRoute::Tcp));
+}
+
+async fn outage(offset: u64) {
+    let (port, _server) = start_server().await;
+    let bridge = link::Link::start(port).await;
+    let a = voice_peer(bridge.port, "alice").await;
+    let b = voice_peer(port, "bob").await;
+    let original = a.state().await.session_id;
+    deliver(&a, &b, 1).await;
+    let mut routes = a.subscribe_events();
+    let initial = bridge.counts();
+    // Enter the last six seconds of the real profile's loss window.
+    bridge.arm(tokio::time::Instant::now() - Duration::from_secs(offset));
+    let mut seen = false;
+    let mut sent = 2;
+    for _ in 0..55 {
+        a.send_audio(frame(sent)).await.unwrap();
+        sent += 1;
+        sleep(Duration::from_millis(100)).await;
+        if a.state().await.voice_route() == Some(VoiceRoute::Tcp) {
+            seen = true;
+            break;
+        }
+    }
+    assert!(seen, "no fallback");
+    wait_for_event(&mut routes, Duration::from_secs(1), |e| {
+        matches!(e, MumbleEvent::VoiceRouteChanged(VoiceRoute::Tcp))
+    })
+    .await
+    .expect("fallback event");
+    deliver(&a, &b, sent).await;
+    deliver(&b, &a, 70).await;
+    assert_eq!(a.state().await.received_voice_route, Some(VoiceRoute::Tcp));
+    assert_eq!(bridge.counts()[0], initial[0]);
+    a.wait_for_udp_ready(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    wait_for_event(&mut routes, Duration::from_secs(1), |e| {
+        matches!(e, MumbleEvent::VoiceRouteChanged(VoiceRoute::Udp))
+    })
+    .await
+    .expect("return event");
+    deliver(&a, &b, sent + 1).await;
+    deliver(&b, &a, 71).await;
+    assert_eq!(a.state().await.received_voice_route, Some(VoiceRoute::Udp));
+    assert_eq!(a.state().await.session_id, original);
+    assert!(bridge.counts()[0] >= initial[0] + 2);
+    bridge.check();
+}
+#[tokio::test]
+async fn ordinary_voice_recovers_from_one_way_loss() {
+    outage(1239).await;
+}
+#[tokio::test]
+async fn ordinary_voice_recovers_from_two_way_loss() {
+    outage(639).await;
+}
+
+#[tokio::test]
+async fn return_route_follows_audio_not_probes() {
+    let (port, _server) = start_server().await;
+    let a = voice_peer(port, "alice").await;
+    let b = voice_peer(port, "bob").await;
+    let c = voice_peer(port, "carol").await;
+    deliver(&c, &b, 10).await;
+    // Alice has paired but has never sent Audio.
+    deliver(&b, &a, 11).await;
+    assert_eq!(a.state().await.received_voice_route, Some(VoiceRoute::Tcp));
+    deliver(&a, &b, 12).await;
+    deliver(&b, &a, 13).await;
+    assert_eq!(a.state().await.received_voice_route, Some(VoiceRoute::Udp));
+    let mut events = b.subscribe_events();
+    let mut raw = vec![0];
+    frame(14).into_proto().encode(&mut raw).unwrap();
+    a.send_message(MumbleMessage::UdpTunnel(raw)).await.unwrap();
+    wait_for_event(
+        &mut events,
+        Duration::from_secs(2),
+        |e| matches!(e,MumbleEvent::UdpAudio(p) if p.frame_number==14),
+    )
+    .await
+    .unwrap();
+    let mut probes = a.subscribe_events();
+    wait_for_event(&mut probes, Duration::from_secs(2), |e| {
+        matches!(e, MumbleEvent::UdpPing(_))
+    })
+    .await
+    .unwrap();
+    let mut other = c.subscribe_events();
+    deliver(&b, &a, 15).await;
+    assert_eq!(a.state().await.received_voice_route, Some(VoiceRoute::Tcp));
+    wait_for_event(
+        &mut other,
+        Duration::from_secs(2),
+        |e| matches!(e,MumbleEvent::UdpAudio(p) if p.frame_number==15),
+    )
+    .await
+    .unwrap();
+    assert_eq!(c.state().await.received_voice_route, Some(VoiceRoute::Udp));
+    deliver(&a, &b, 16).await;
+    deliver(&b, &a, 17).await;
+    assert_eq!(a.state().await.received_voice_route, Some(VoiceRoute::Udp));
+}
+
+#[tokio::test]
+async fn modern_packet_contract() {
+    let (a, b, id, _) = connect_pair_custom(false, false).await;
+    for bad in [
+        VoicePacket {
+            header: AudioHeader::Context(0),
+            ..frame(1)
+        },
+        VoicePacket {
+            opus_data: vec![],
+            ..frame(2)
+        },
+        VoicePacket {
+            opus_data: vec![0; 1024],
+            ..frame(3)
+        },
+    ] {
+        assert!(a.send_audio(bad).await.is_err());
+    }
+    let mut rx = b.subscribe_events();
+    let mut own = a.subscribe_events();
+    let mut audio = frame(0).into_proto();
+    audio.header = None;
+    audio.sender_session = 900;
+    audio.volume_adjustment = 1.5;
+    for xyz in [vec![1., 2.], vec![]] {
+        audio.positional_data = xyz;
+        let mut raw = vec![0];
+        audio.encode(&mut raw).unwrap();
+        a.send_message(MumbleMessage::UdpTunnel(raw)).await.unwrap();
+    }
+    let Some(MumbleEvent::UdpAudio(p)) = wait_for_event(&mut rx, Duration::from_secs(1), |e| {
+        matches!(e, MumbleEvent::UdpAudio(_))
+    })
+    .await
+    else {
+        panic!("missing default")
+    };
+    assert_eq!(
+        p,
+        VoicePacket {
+            sender_session: Some(id),
+            header: AudioHeader::Context(0),
+            ..frame(0)
+        }
+    );
+    a.send_audio(VoicePacket {
+        header: AudioHeader::Target(31),
+        ..frame(10)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(wait_for_event(&mut own,Duration::from_secs(1),|e|matches!(e,MumbleEvent::UdpAudio(_))).await,Some(MumbleEvent::UdpAudio(p)) if p.frame_number==10 && p.sender_session==Some(id))
+    );
+    assert!(
+        wait_for_event(&mut rx, Duration::from_millis(150), |e| matches!(
+            e,
+            MumbleEvent::UdpAudio(_)
+        ))
+        .await
+        .is_none()
+    );
+}
+
+#[cfg(feature = "audio")]
+#[tokio::test]
+async fn terminal_and_restart_on_both_paths() {
+    use mumblers::audio::AudioEncoder;
+    for udp in [false, true] {
+        let (a, b, id, _) = connect_pair_custom(udp, udp).await;
+        // Establish Bob's return path before Alice talks.
+        deliver(&b, &a, 11).await;
+        let mut rx = b.subscribe_events();
+        let mut enc = AudioEncoder::new(0).unwrap();
+        enc.set_positional(Some([1., 2., 3.]));
+        let pcm: Vec<_> = (0..960).map(|i| ((i % 73 - 36) * 300) as i16).collect();
+        for (i, p) in [
+            enc.encode_frame(&pcm).unwrap(),
+            enc.finish_frame(&pcm).unwrap(),
+            enc.encode_frame(&pcm).unwrap(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            a.send_audio(p.clone()).await.unwrap();
+            let mut raw = false;
+            loop {
+                match tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                {
+                    MumbleEvent::UdpAudio(q) => {
+                        assert_eq!(q.opus_data, p.opus_data);
+                        assert_eq!(q.is_terminator, i == 1);
+                        assert_eq!(q.sender_session, Some(id));
+                        raw = true;
+                    }
+                    MumbleEvent::AudioChunk { session_id, chunk } => {
+                        assert!(raw);
+                        assert_eq!(session_id, id);
+                        assert_eq!(chunk.header, AudioHeader::Context(0));
+                        assert_eq!(chunk.sender_session, Some(id));
+                        assert_eq!(chunk.positional_data, Some([1., 2., 3.]));
+                        assert_eq!(chunk.volume_adjustment, None);
+                        assert_eq!(chunk.frame_number, [0, 2, 0][i]);
+                        assert_eq!(chunk.is_terminator, i == 1);
+                        assert!(chunk.pcm.iter().any(|&v| v != 0));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            b.state().await.received_voice_route,
+            Some(if udp {
+                VoiceRoute::Udp
+            } else {
+                VoiceRoute::Tcp
+            })
+        );
+    }
+}
+
+async fn update(peer: &MumbleConnection, mut change: mumblers::proto::mumble::UserState) {
+    let mut events = peer.subscribe_events();
+    let session = peer.state().await.session_id;
+    change.session = session;
+    peer.send_message(MumbleMessage::UserState(change))
+        .await
+        .unwrap();
+    wait_for_event(
+        &mut events,
+        Duration::from_secs(2),
+        |e| matches!(e,MumbleEvent::UserState(s) if s.session==session && s.actor==session),
+    )
+    .await
+    .unwrap();
+}
+async fn blocked(sender: &MumbleConnection, listener: &MumbleConnection, n: u64) {
+    let mut rx = listener.subscribe_events();
+    sender.send_audio(frame(n)).await.unwrap();
+    assert!(
+        wait_for_event(&mut rx, Duration::from_millis(150), |e| matches!(
+            e,
+            MumbleEvent::UdpAudio(_)
+        ))
+        .await
+        .is_none(),
+        "unauthorized {n}"
+    );
+}
+#[tokio::test]
+async fn normal_audience_changes() {
+    use mumblers::proto::mumble::UserState;
+    for udp in [false, true] {
+        let (a, b, _, _) = connect_pair_custom(udp, udp).await;
+        deliver(&b, &a, 1).await;
+        deliver(&a, &b, 2).await;
+        for (i, change) in [
+            UserState {
+                self_mute: Some(true),
+                ..Default::default()
+            },
+            UserState {
+                mute: Some(true),
+                ..Default::default()
+            },
+            UserState {
+                suppress: Some(true),
+                ..Default::default()
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            update(&a, change).await;
+            blocked(&a, &b, 3 + i as u64).await;
+            update(
+                &a,
+                UserState {
+                    mute: Some(false),
+                    self_mute: Some(false),
+                    suppress: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await;
+            deliver(&a, &b, 10 + i as u64).await;
+        }
+        for change in [
+            UserState {
+                self_deaf: Some(true),
+                ..Default::default()
+            },
+            UserState {
+                deaf: Some(true),
+                ..Default::default()
+            },
+        ] {
+            update(&b, change).await;
+            blocked(&a, &b, 20).await;
+            update(
+                &b,
+                UserState {
+                    deaf: Some(false),
+                    self_deaf: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await;
+            deliver(&a, &b, 21).await;
+        }
+        update(
+            &a,
+            UserState {
+                channel_id: Some(0),
+                ..Default::default()
+            },
+        )
+        .await;
+        blocked(&a, &b, 30).await;
+        update(
+            &b,
+            UserState {
+                channel_id: Some(0),
+                ..Default::default()
+            },
+        )
+        .await;
+        deliver(&a, &b, 31).await;
+    }
+}
+
+#[tokio::test]
+async fn silent_room_blocks_even_loopback() {
+    let (port, _) = start_server_with_config(ServerConfig {
+        channels: vec![ChannelConfig {
+            name: "Silent".into(),
+            parent: Some("Root".into()),
+            silent: Some(true),
+            description: None,
+            noenter: None,
+            max_users: None,
+            position: None,
+        }],
+        ..Default::default()
+    })
+    .await;
+    for udp in [false, true] {
+        let mut peers = Vec::new();
+        for name in ["source", "listener"] {
+            let mut peer = MumbleConnection::new(
+                ConnectionConfig::builder("127.0.0.1")
+                    .port(port)
+                    .username(format!("{name}{udp}"))
+                    .accept_invalid_certs(true)
+                    .enable_udp(udp)
+                    .build(),
+            );
+            peer.connect().await.unwrap();
+            if udp {
+                peer.wait_for_udp_ready(Some(Duration::from_secs(2)))
+                    .await
+                    .unwrap();
+            }
+            peers.push(peer);
+        }
+        let (a, b) = (&peers[0], &peers[1]);
+        deliver(b, a, 1).await;
+        deliver(a, b, 2).await;
+        for peer in [a, b] {
+            update(
+                peer,
+                mumblers::proto::mumble::UserState {
+                    channel_id: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(
+                peer.state()
+                    .await
+                    .user_channel(peer.state().await.session_id.unwrap()),
+                Some(1)
+            );
+        }
+        blocked(a, b, 3).await;
+        let mut own = a.subscribe_events();
+        a.send_audio(VoicePacket {
+            header: AudioHeader::Target(31),
+            ..frame(4)
+        })
+        .await
+        .unwrap();
+        assert!(
+            wait_for_event(&mut own, Duration::from_millis(150), |e| matches!(
+                e,
+                MumbleEvent::UdpAudio(_)
+            ))
+            .await
+            .is_none()
+        );
     }
 }

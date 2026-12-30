@@ -19,6 +19,9 @@ pub struct ChannelConfig {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "config", derive(serde::Deserialize, serde::Serialize))]
 pub struct ServerConfig {
+    /// Authenticated control inactivity limit in seconds.
+    #[cfg_attr(feature = "config", serde(default = "default_idle_timeout"))]
+    pub idle_timeout_secs: u32,
     pub bind_host: String,
     pub bind_port: u16,
     pub udp_bind_port: u16,
@@ -49,6 +52,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            idle_timeout_secs: default_idle_timeout(),
             bind_host: "127.0.0.1".to_string(),
             bind_port: 64738,
             udp_bind_port: 64738,
@@ -84,6 +88,10 @@ fn default_codec_beta() -> i32 {
 
 fn default_codec_prefer_alpha() -> bool {
     true
+}
+
+fn default_idle_timeout() -> u32 {
+    30
 }
 
 fn default_enable_opus() -> bool {

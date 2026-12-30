@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use mumblers::server::{MumbleServer, ServerConfig};
-use mumblers::MumbleEvent;
+use mumblers::{ConnectionConfig, MumbleConnection, MumbleEvent};
 use rcgen::generate_simple_self_signed;
 use std::sync::Arc;
 use tokio::time::{timeout, Duration, Instant};
@@ -83,4 +83,20 @@ where
             Err(_) => return None,
         }
     }
+}
+
+pub async fn voice_peer(port: u16, name: &str) -> MumbleConnection {
+    let cfg = ConnectionConfig::builder("127.0.0.1")
+        .port(port)
+        .username(name)
+        .accept_invalid_certs(true)
+        .enable_udp(true)
+        .build();
+    let mut client = MumbleConnection::new(cfg);
+    client.connect().await.unwrap();
+    client
+        .wait_for_udp_ready(Some(Duration::from_secs(3)))
+        .await
+        .unwrap();
+    client
 }

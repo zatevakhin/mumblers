@@ -35,6 +35,46 @@ self-signed certificate only, opt in with
 `.accept_invalid_certs(true)`. This disables certificate and hostname verification and must not
 be used for public or untrusted servers.
 
+### Voice: raw packets and PCM
+
+Subscribe with `connection.subscribe_events()` before sending. Use `send_audio`
+with an Opus-bearing `VoicePacket` (`AudioHeader::Target(0)` for room speech).
+`MumbleEvent::UdpAudio` reports raw packets on either UDP or the TLS tunnel;
+these are arrival observations, not ordered playout. Inspect `sender_session`
+and `AudioHeader::Context` on receipt. Enable UDP with `.enable_udp(true)`;
+current probe echoes select UDP and a lost path falls back to TLS. Submission
+is not delivery. Handle `Disconnected` and choose when to reconnect.
+
+With `--features audio`, feed `AudioEncoder::new(0)` mono 48 kHz `i16` PCM,
+`frame_size()` samples every 20 ms. Send each `encode_frame` result; use
+`finish_frame` instead for the final frame. Consume `MumbleEvent::AudioChunk`
+per session for ordered PCM, timing, position, gain and terminal status. Handle
+broadcast lag explicitly. No physical audio device is required.
+
+### Independent voice fixture
+
+`cargo test --locked --features audio --test interop_voice` runs Rust controls,
+not stock acceptance. The independent profile requires Linux with unprivileged
+network namespaces, `unshare`, `ip`, Python 3.11+ with SQLite, OpenSSL, Opus,
+PulseAudio (`pacat`, `pactl`, pipe source and null sink), and unmodified Mumble
+and Murmur **1.5.939**. It uses private loopback, disposable TLS identities,
+virtual generated sources and separate playback monitors. Allow several GiB
+under `/tmp`. From the repository root:
+
+```sh
+export VOICE_EVIDENCE=$(mktemp -d)
+nix develop -c nix shell nixpkgs#murmur nixpkgs#mumble nixpkgs#pulseaudio -c python3 tests/voice_stock.py --long
+```
+
+Use a new empty directory per run. `--exercise` is only a ten-second smoke
+check. `--long` starts both 30-minute paths after the clean controls. Inspect
+`build.txt`, per-path `events.log`, SHA-256 manifests and s16le mono 48 kHz
+recordings even on failure. Scheduled inputs concatenate five-second blocks;
+Alice's pauses are identified in the submission timeline. Check the recovery
+deadlines, route observations, control replies, isolation and marker scores
+against the V8 design before claiming acceptance. Missing evidence, a skipped
+profile or a passing smoke test is not a pass.
+
 ### Minimal Server
 
 ```rust

@@ -6,12 +6,39 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::proto::mumble::{
     Authenticate, ChannelRemove, ChannelState, CodecVersion, CryptSetup, PermissionDenied, Ping,
-    Reject, ServerConfig, ServerSync, TextMessage, UdpTunnel, UserRemove, UserState, Version,
-    VoiceTarget,
+    Reject, ServerConfig, ServerSync, TextMessage, UserRemove, UserState, Version, VoiceTarget,
 };
 
 /// Protocol revision tuple (major, minor, patch) advertised to the server.
-pub const PROTOCOL_VERSION: (u32, u32, u32) = (1, 5, 735);
+pub const PROTOCOL_VERSION: (u32, u32, u32) = (1, 5, 939);
+
+pub(crate) fn local_version() -> Version {
+    use std::env;
+
+    let major = PROTOCOL_VERSION.0 as u64;
+    let minor = PROTOCOL_VERSION.1 as u64;
+    let patch = PROTOCOL_VERSION.2 as u64;
+
+    let version_v1_patch = PROTOCOL_VERSION.2.min(255);
+    let version_v1 = (PROTOCOL_VERSION.0 << 16) | (PROTOCOL_VERSION.1 << 8) | version_v1_patch;
+    let version_v2 = (major << 48) | (minor << 32) | (patch << 16);
+
+    Version {
+        version_v1: Some(version_v1),
+        version_v2: Some(version_v2),
+        release: Some(format!("mumblers {}", env!("CARGO_PKG_VERSION"))),
+        os: Some(format!("{} {}", env::consts::OS, env::consts::ARCH)),
+        os_version: None,
+    }
+}
+
+pub(crate) fn modern(version: &Version) -> bool {
+    match version.version_v2 {
+        Some(v) => v >= 0x0001_0005_0000_0000,
+        None => version.version_v1.is_some_and(|v| v >= 0x0001_0500),
+    }
+}
+
 /// Size of the Mumble TCP framing header in bytes.
 pub const TCP_PREAMBLE_SIZE: usize = 6;
 /// Umurmur-compatible maximum TCP payload size (BUFSIZE 8192 - preamble).
@@ -391,25 +418,7 @@ impl TryFrom<MessageEnvelope> for MumbleMessage {
                     kind: TcpMessageKind::Version,
                     source,
                 })?,
-            TcpMessageKind::UdpTunnel => {
-                // Support both:
-                // - Raw tunneled bytes as the TCP payload (umurmur-style)
-                // - Protobuf-wrapped UDPTunnel { packet: bytes }
-                //
-                // The protobuf message is trivial. We only unwrap if re-encoding matches the
-                // original payload to avoid false positives when the raw payload happens to
-                // start with the same tag byte.
-                let payload = envelope.payload;
-                if payload.first().copied() == Some(0x0a) {
-                    if let Ok(tunnel) = UdpTunnel::decode(payload.as_slice()) {
-                        let mut check = Vec::new();
-                        if tunnel.encode(&mut check).is_ok() && check == payload {
-                            return Ok(MumbleMessage::UdpTunnel(tunnel.packet));
-                        }
-                    }
-                }
-                MumbleMessage::UdpTunnel(payload)
-            }
+            TcpMessageKind::UdpTunnel => MumbleMessage::UdpTunnel(envelope.payload),
             TcpMessageKind::Authenticate => Authenticate::decode(envelope.payload.as_slice())
                 .map(MumbleMessage::Authenticate)
                 .map_err(|source| MessageDecodeError::Decode {

@@ -63,7 +63,7 @@ impl MockMumbleServer {
 
                             // Write version
                             let version = Version {
-                                version_v1: Some(1),
+                                version_v1: Some(0x105ff),
                                 ..Default::default()
                             };
                             let envelope = MessageEnvelope::try_from_message(
@@ -219,10 +219,9 @@ async fn start_server_that_closes_after_handshake() -> MockMumbleServer {
 
                         let _ = mumblers::messages::read_envelope(&mut reader).await.unwrap();
                         let _ = mumblers::messages::read_envelope(&mut reader).await.unwrap();
-                        let _ = mumblers::messages::read_envelope(&mut reader).await.unwrap();
 
                         let version = Version {
-                            version_v1: Some(1),
+                            version_v1: Some(0x105ff),
                             ..Default::default()
                         };
                         MessageEnvelope::try_from_message(TcpMessageKind::Version, &version)
@@ -322,11 +321,130 @@ async fn test_event_stream_version() {
         .unwrap()
         .unwrap();
 
-    if let MumbleEvent::Version(_) = event {
-        // expected
-    } else {
-        panic!("Expected MumbleEvent::Version, got {:?}", event);
+    let MumbleEvent::Version(v) = event else {
+        panic!("missing version")
+    };
+    assert_eq!(connection.server_version(), Some(&v));
+    let codec = mumblers::proto::mumble::CodecVersion::default();
+    assert!(connection
+        .send_message(MumbleMessage::CodecVersion(codec))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn opus_selection_changes() {
+    use mumblers::messages::{read_envelope, write_message};
+    use mumblers::proto::mumble::CodecVersion;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut client = MumbleConnection::new(
+        ConnectionConfig::builder("127.0.0.1")
+            .port(port)
+            .enable_udp(false)
+            .accept_invalid_certs(true)
+            .build(),
+    );
+    let mut events = client.subscribe_events();
+    let peer = tokio::spawn(async move {
+        let cert = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let tls = TlsServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.serialize_der().unwrap().into()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(cert.serialize_private_key_der().into()),
+            )
+            .unwrap();
+        let mut io = TlsAcceptor::from(Arc::new(tls))
+            .accept(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let MumbleMessage::Version(v) =
+            MumbleMessage::try_from(read_envelope(&mut io).await.unwrap()).unwrap()
+        else {
+            panic!()
+        };
+        let MumbleMessage::Authenticate(auth) =
+            MumbleMessage::try_from(read_envelope(&mut io).await.unwrap()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(auth.opus, Some(true));
+        write_message(
+            &mut io,
+            &MumbleMessage::Version(Version {
+                version_v1: Some(1),
+                version_v2: Some(0x0001_0005_03ab_0000),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        {
+            let opus = true;
+            write_message(
+                &mut io,
+                &MumbleMessage::CodecVersion(CodecVersion {
+                    opus: Some(opus),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        write_message(
+            &mut io,
+            &MumbleMessage::ServerSync(ServerSync {
+                session: Some(1),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        for opus in [false, true] {
+            assert!(matches!(
+                MumbleMessage::try_from(read_envelope(&mut io).await.unwrap()).unwrap(),
+                MumbleMessage::Ping(_)
+            ));
+            write_message(
+                &mut io,
+                &MumbleMessage::CodecVersion(CodecVersion {
+                    opus: Some(opus),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(v.version_v1, Some(0x105ff));
+        assert_eq!(v.version_v2, Some(0x0001_0005_03ab_0000));
+        io
+    });
+    client.connect().await.unwrap();
+    assert_eq!(client.codec_version().await.unwrap().opus, Some(true));
+    while !matches!(events.recv().await.unwrap(), MumbleEvent::ServerSync(_)) {}
+    for opus in [false, true] {
+        client.send_ping().await.unwrap();
+        loop {
+            if let MumbleEvent::CodecVersion(c) =
+                tokio::time::timeout(Duration::from_secs(2), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            {
+                assert_eq!(c.opus, Some(opus));
+                assert_eq!(client.codec_version().await, Some(c));
+                if !opus {
+                    assert!(matches!(
+                        client.send_audio(sample_voice_packet()).await,
+                        Err(MumbleError::Protocol(_))
+                    ));
+                }
+                break;
+            }
+        }
     }
+    peer.await.unwrap();
 }
 
 #[tokio::test]
@@ -584,7 +702,7 @@ async fn test_server_close_emits_disconnected_and_clears_state() {
 }
 
 #[tokio::test]
-async fn test_send_audio_fails_before_udp_ready() {
+async fn test_send_audio_requires_opus_selection() {
     let server = MockMumbleServer::new().await;
     let host_port: Vec<&str> = server.addr().split(':').collect();
     let host = host_port[0];
@@ -599,7 +717,10 @@ async fn test_send_audio_fails_before_udp_ready() {
     let mut connection = MumbleConnection::new(config);
     connection.connect().await.unwrap();
 
-    assert_connection_lost(connection.send_audio(sample_voice_packet()).await);
+    assert!(matches!(
+        connection.send_audio(sample_voice_packet()).await,
+        Err(MumbleError::Protocol(_))
+    ));
 }
 
 #[tokio::test]

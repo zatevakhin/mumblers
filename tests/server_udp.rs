@@ -69,3 +69,121 @@ async fn udp_pair_and_ping_echo() {
     let state = c.state().await;
     assert!(state.udp.is_some(), "udp crypt should be set");
 }
+
+use mumblers::{
+    crypto::ocb2::CryptStateOcb2,
+    messages::MumbleMessage,
+    proto::{mumble::CryptSetup, mumble_udp::Ping},
+    MumbleEvent,
+};
+use prost::Message;
+use tokio::net::UdpSocket;
+async fn echo(sock: &UdpSocket, crypt: &mut CryptStateOcb2, timestamp: u64) {
+    let mut ping = vec![1];
+    Ping {
+        timestamp,
+        ..Default::default()
+    }
+    .encode(&mut ping)
+    .unwrap();
+    sock.send(&crypt.encrypt(&ping).unwrap()).await.unwrap();
+    let mut buf = [0; 1024];
+    let len = tokio::time::timeout(Duration::from_secs(2), sock.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let plain = crypt.decrypt(&buf[..len]).unwrap();
+    assert_eq!(plain, ping);
+}
+#[tokio::test]
+async fn server_live_nonce_and_directional_recovery() {
+    let (port, _server) = start_server().await;
+    let mut c = MumbleConnection::new(
+        ConnectionConfig::builder("127.0.0.1")
+            .port(port)
+            .accept_invalid_certs(true)
+            .enable_udp(false)
+            .build(),
+    );
+    c.connect().await.unwrap();
+    let params = c.state().await.udp.unwrap();
+    let mut crypt = CryptStateOcb2::new();
+    crypt.set_key(&params.key, &params.client_nonce, &params.server_nonce);
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sock.connect(("127.0.0.1", port)).await.unwrap();
+    echo(&sock, &mut crypt, 12345).await;
+    let mut events = c.subscribe_events();
+    c.send_message(MumbleMessage::CryptSetup(CryptSetup::default()))
+        .await
+        .unwrap();
+    let MumbleEvent::CryptSetup(reply) =
+        common::wait_for_event(&mut events, Duration::from_secs(2), |e| {
+            matches!(e, MumbleEvent::CryptSetup(_))
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(reply.key.is_none() && reply.client_nonce.is_none());
+    assert!(reply.server_nonce.as_deref() == Some(&crypt.decrypt_iv()[..]));
+    let new = [21; 16];
+    crypt.set_encrypt_iv(&new);
+    for msg in [
+        CryptSetup {
+            key: Some(rand::random::<[u8; 16]>().to_vec()),
+            client_nonce: Some(vec![8; 16]),
+            server_nonce: Some(vec![6; 16]),
+        },
+        CryptSetup {
+            client_nonce: Some(new.to_vec()),
+            ..Default::default()
+        },
+    ] {
+        c.send_message(MumbleMessage::CryptSetup(msg))
+            .await
+            .unwrap();
+    }
+    // A periodic heartbeat may already be in flight; wait for our own barrier.
+    c.send_message(MumbleMessage::Ping(mumblers::proto::mumble::Ping {
+        timestamp: Some(777),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    common::wait_for_event(
+        &mut events,
+        Duration::from_secs(2),
+        |e| matches!(e, MumbleEvent::Ping { message, .. } if message.timestamp == Some(777)),
+    )
+    .await
+    .unwrap();
+    echo(&sock, &mut crypt, 67890).await;
+}
+#[tokio::test]
+async fn authenticated_port_change_preserves_live_state() {
+    for host in ["127.0.0.1", "::1"] {
+        let (port, _server) = common::start_server_with_config(mumblers::server::ServerConfig {
+            bind_host: host.into(),
+            ..Default::default()
+        })
+        .await;
+        let mut c = MumbleConnection::new(
+            ConnectionConfig::builder(host)
+                .port(port)
+                .accept_invalid_certs(true)
+                .enable_udp(false)
+                .build(),
+        );
+        c.connect().await.unwrap();
+        let params = c.state().await.udp.unwrap();
+        let mut crypt = CryptStateOcb2::new();
+        crypt.set_key(&params.key, &params.client_nonce, &params.server_nonce);
+        let a = UdpSocket::bind((host, 0)).await.unwrap();
+        let b = UdpSocket::bind((host, 0)).await.unwrap();
+        for (i, sock) in [&a, &b, &a].into_iter().enumerate() {
+            sock.connect((host, port)).await.unwrap();
+            echo(sock, &mut crypt, u64::MAX - i as u64).await;
+        }
+    }
+}

@@ -18,13 +18,7 @@ type ChannelBuild = (
     u32,
 );
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TcpTunnelMode {
-    /// UDPTunnel payload contains plaintext MumbleUDP frames.
-    Plain,
-    /// UDPTunnel payload contains OCB2-encrypted UDP datagrams.
-    Encrypted,
-}
+use crate::state::VoiceRoute;
 
 #[derive(Debug, Clone)]
 pub struct ChannelInfo {
@@ -149,6 +143,8 @@ pub(super) struct UdpCryptUpdate {
 
 #[derive(Debug, Clone, Default)]
 pub struct VoiceStats {
+    pub peer_ping: Option<crate::proto::mumble::Ping>,
+    pub resyncs: u32,
     pub packets: u64,
     pub last_frame: Option<u64>,
     pub last_update: Option<Instant>,
@@ -179,10 +175,12 @@ struct InnerState {
     user_names: HashMap<String, SessionId>,
     conns: HashMap<SessionId, mpsc::Sender<MumbleMessage>>,
     crypt: HashMap<SessionId, UdpCrypt>,
+    plugin_contexts: HashMap<SessionId, Vec<u8>>,
+    peers: HashMap<SessionId, IpAddr>,
     udp_pair: HashMap<SessionId, SocketAddr>,
     udp_pair_by_addr: HashMap<SocketAddr, SessionId>,
     crypt_states: HashMap<SessionId, Arc<tokio::sync::Mutex<CryptStateOcb2>>>,
-    tcp_tunnel_mode: HashMap<SessionId, TcpTunnelMode>,
+    voice_route: HashMap<SessionId, VoiceRoute>,
     voice_stats: HashMap<SessionId, VoiceStats>,
     last_resync_request: HashMap<SessionId, Instant>,
     /// Per-session voice target storage: session -> (target_id -> targets).
@@ -210,10 +208,12 @@ impl ServerState {
                 user_names: HashMap::new(),
                 conns: HashMap::new(),
                 crypt: HashMap::new(),
+                plugin_contexts: HashMap::new(),
+                peers: HashMap::new(),
                 udp_pair: HashMap::new(),
                 udp_pair_by_addr: HashMap::new(),
                 crypt_states: HashMap::new(),
-                tcp_tunnel_mode: HashMap::new(),
+                voice_route: HashMap::new(),
                 voice_stats: HashMap::new(),
                 last_resync_request: HashMap::new(),
                 voice_targets: HashMap::new(),
@@ -307,11 +307,13 @@ impl ServerState {
         }
         g.conns.remove(&session);
         g.crypt.remove(&session);
+        g.plugin_contexts.remove(&session);
+        g.peers.remove(&session);
         if let Some(addr) = g.udp_pair.remove(&session) {
             g.udp_pair_by_addr.remove(&addr);
         }
         g.crypt_states.remove(&session);
-        g.tcp_tunnel_mode.remove(&session);
+        g.voice_route.remove(&session);
         g.voice_stats.remove(&session);
         g.last_resync_request.remove(&session);
         g.voice_targets.remove(&session);
@@ -524,6 +526,8 @@ impl ServerState {
             }
             if client_nonce_changed {
                 guard.set_decrypt_iv(&next.client_nonce);
+                let stats = g.voice_stats.entry(session).or_default();
+                stats.resyncs = stats.resyncs.saturating_add(1);
             }
         }
         g.crypt.insert(session, next);
@@ -550,9 +554,20 @@ impl ServerState {
         Ok(true)
     }
 
-    pub async fn crypt_entries(&self) -> Vec<(SessionId, UdpCrypt)> {
+    pub async fn set_peer(&self, session: SessionId, peer: IpAddr) {
+        self.inner
+            .write()
+            .await
+            .peers
+            .insert(session, peer.to_canonical());
+    }
+
+    pub async fn candidates(&self, peer: IpAddr) -> Vec<SessionId> {
         let g = self.inner.read().await;
-        g.crypt.iter().map(|(k, v)| (*k, *v)).collect()
+        g.peers
+            .iter()
+            .filter_map(|(&id, &ip)| (ip == peer.to_canonical()).then_some(id))
+            .collect()
     }
 
     pub async fn set_udp_pair(&self, session: SessionId, addr: SocketAddr) {
@@ -586,14 +601,19 @@ impl ServerState {
         g.crypt_states.get(&session).cloned()
     }
 
-    pub async fn get_tcp_tunnel_mode(&self, session: SessionId) -> Option<TcpTunnelMode> {
+    /// Ping pairing establishes an address, not the recipient's media preference.
+    pub async fn voice_udp_endpoint(&self, session: SessionId) -> Option<SocketAddr> {
         let g = self.inner.read().await;
-        g.tcp_tunnel_mode.get(&session).copied()
+        if g.voice_route.get(&session) == Some(&VoiceRoute::Udp) {
+            g.udp_pair.get(&session).copied()
+        } else {
+            None
+        }
     }
 
-    pub async fn set_tcp_tunnel_mode(&self, session: SessionId, mode: TcpTunnelMode) {
+    pub async fn set_voice_route(&self, session: SessionId, mode: VoiceRoute) {
         let mut g = self.inner.write().await;
-        g.tcp_tunnel_mode.insert(session, mode);
+        g.voice_route.insert(session, mode);
     }
 
     pub async fn channel_members(&self, channel_id: u32) -> Vec<SessionId> {
@@ -613,9 +633,47 @@ impl ServerState {
         us: &crate::proto::mumble::UserState,
     ) -> Option<UserInfo> {
         let mut g = self.inner.write().await;
+        if let Some(context) = &us.plugin_context {
+            if context.is_empty() {
+                g.plugin_contexts.remove(&session);
+            } else {
+                g.plugin_contexts.insert(session, context.clone());
+            }
+        }
         let info = g.users.get_mut(&session)?;
         info.apply_update(us);
         Some(info.clone())
+    }
+
+    pub async fn may_speak(&self, session: SessionId) -> bool {
+        let g = self.inner.read().await;
+        let Some(user) = g.users.get(&session) else {
+            return false;
+        };
+        !user.mute
+            && !user.self_mute
+            && !user.deaf
+            && !user.self_deaf
+            && !user.suppress
+            && g.channels
+                .get(&user.channel_id)
+                .is_some_and(|room| !room.silent)
+    }
+
+    pub async fn may_hear(&self, session: SessionId) -> bool {
+        let g = self.inner.read().await;
+        g.users.get(&session).is_some_and(|u| {
+            !u.deaf
+                && !u.self_deaf
+                && g.channels
+                    .get(&u.channel_id)
+                    .is_some_and(|room| !room.silent)
+        })
+    }
+
+    pub async fn same_context(&self, sender: SessionId, receiver: SessionId) -> bool {
+        let g = self.inner.read().await;
+        g.plugin_contexts.get(&sender) == g.plugin_contexts.get(&receiver)
     }
 
     /// Store voice target entries for a given session and target ID (1-30).
@@ -698,6 +756,13 @@ impl ServerState {
         }
 
         recipients
+    }
+
+    pub async fn note_ping(&self, session: SessionId, peer: crate::proto::mumble::Ping) -> u32 {
+        let mut g = self.inner.write().await;
+        let stats = g.voice_stats.entry(session).or_default();
+        stats.peer_ping = Some(peer);
+        stats.resyncs
     }
 
     pub async fn record_voice_packet(

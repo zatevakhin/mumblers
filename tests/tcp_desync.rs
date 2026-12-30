@@ -36,14 +36,14 @@ async fn tcp_reader_does_not_desync_on_partial_preamble() {
         let (sock, _) = listener.accept().await.unwrap();
         let mut tls = acceptor.accept(sock).await.unwrap();
 
-        // Client sends Version, Authenticate, CodecVersion.
-        for _ in 0..3 {
+        // Client sends Version, Authenticate.
+        for _ in 0..2 {
             let _ = mumblers::messages::read_envelope(&mut tls).await.unwrap();
         }
 
         // Complete handshake.
         let version = Version {
-            version_v1: Some(1),
+            version_v1: Some(0x105ff),
             ..Default::default()
         };
         let env = MessageEnvelope::try_from_message(TcpMessageKind::Version, &version).unwrap();
