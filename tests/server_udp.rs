@@ -1,6 +1,62 @@
 mod common;
 
 use common::start_server;
+
+#[tokio::test]
+async fn modern_discovery() {
+    let (port, _server) = common::start_server_with_config(mumblers::server::ServerConfig {
+        max_users: Some(7),
+        max_bandwidth: Some(96000),
+        ..Default::default()
+    })
+    .await;
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sock.connect(("127.0.0.1", port)).await.unwrap();
+    let mut buf = [0; 512];
+    for packet in [vec![1, 8, 7], vec![1, 255], vec![0; 12]] {
+        sock.send(&packet).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), sock.recv(&mut buf))
+                .await
+                .is_err(),
+            "unexpected reply to {packet:?}"
+        );
+    }
+    let mut peers = vec![];
+    for (name, kind) in [
+        ("bot", mumblers::ClientType::Bot),
+        ("human", mumblers::ClientType::Regular),
+    ] {
+        let mut c = MumbleConnection::new(
+            ConnectionConfig::builder("127.0.0.1")
+                .port(port)
+                .username(name)
+                .client_type(kind)
+                .accept_invalid_certs(true)
+                .build(),
+        );
+        c.connect().await.unwrap();
+        peers.push(c);
+    }
+    sock.send(&[1, 8, 7, 16, 1]).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(2), sock.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(buf[0], 1);
+    let p = Ping::decode(&buf[1..n]).unwrap();
+    assert_eq!(
+        (
+            p.timestamp,
+            p.user_count,
+            p.max_user_count,
+            p.max_bandwidth_per_user
+        ),
+        (7, 1, 7, 96000)
+    );
+    assert_ne!(p.server_version_v2, 0);
+    assert_eq!(peers[1].state().await.users.len(), 2);
+}
 use mumblers::{ConnectionConfig, MumbleConnection};
 use tokio::time::{sleep, Duration};
 
@@ -82,6 +138,8 @@ async fn echo(sock: &UdpSocket, crypt: &mut CryptStateOcb2, timestamp: u64) {
     let mut ping = vec![1];
     Ping {
         timestamp,
+        request_extended_information: true,
+        server_version_v2: 99,
         ..Default::default()
     }
     .encode(&mut ping)
@@ -93,7 +151,14 @@ async fn echo(sock: &UdpSocket, crypt: &mut CryptStateOcb2, timestamp: u64) {
         .unwrap()
         .unwrap();
     let plain = crypt.decrypt(&buf[..len]).unwrap();
-    assert_eq!(plain, ping);
+    assert_eq!(plain[0], 1);
+    assert_eq!(
+        Ping::decode(&plain[1..]).unwrap(),
+        Ping {
+            timestamp,
+            ..Default::default()
+        }
+    );
 }
 #[tokio::test]
 async fn server_live_nonce_and_directional_recovery() {

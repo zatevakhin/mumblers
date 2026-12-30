@@ -68,6 +68,43 @@ remain subject to the separate frame limit. Defaults are 5000 UTF-8 bytes,
 131072 decoded bytes per image and 200 authenticated UDP packets per second.
 `max_bandwidth` is a per-user rolling bit budget shared across both voice routes.
 
+Comments, textures and channel descriptions use `image_message_length`
+(default 131072 bytes per object). Send your own comment or texture with
+`UserState`; editing only a channel description requires Write (1) there.
+Send an empty value to clear it. Values below 128 bytes arrive inline.
+For larger objects, a hash without a value means unresolved. Call
+`request_blobs(RequestBlob { session_comment: vec![session], ..Default::default() })`
+(or use `session_texture` and `channel_description`), then check the snapshot
+after the corresponding state event. Only matching full values resolve the
+current hash. Retrieval requires Traverse (2) in the subject's room. Content
+identifiers use the protocol's SHA-1 via ring, not an identity check.
+
+### Suggestions and context actions
+
+`MumbleEvent::SuggestConfig` and `state().await.suggestions` expose advisory
+`version_v1`, `version_v2`, `positional` and `push_to_talk` without changing
+client settings. Omission differs from explicit false or zero.
+
+An embedded server can call `handle.add_action(modify, required_mask).await?`
+with a `ContextActionModify` identifier, caption and context bits (server 1,
+channel 2, user 4). Drain its bounded receiver of `Invocation { caller, request }`.
+The server checks Traverse and the required bits at root, the specified room,
+or the live subject's room. `handle.remove_action(id).await` withdraws it.
+Clients observe `MumbleEvent::ContextActionModify` and the snapshot's `actions`
+map. Use `send_message(MumbleMessage::ContextAction(request))` with neither
+selector for server, only `channel_id` for channel, or only `session` for user.
+The application decides what to do with an invocation.
+
+### Opaque plugin data
+
+Use `send_message(MumbleMessage::PluginDataTransmission(packet))` with
+`receiver_sessions` (1-64 entries), `data_id` (1-100 UTF-8 bytes) and `data`
+(1-1024 bytes). These are local policy limits. The server accepts four
+valid submissions per session per rolling second and drops excess traffic.
+Each distinct listed live session receives `MumbleEvent::PluginDataTransmission`
+with the authenticated sender and original ID and bytes, never the audience.
+No code runs on receipt. Delivery is not acknowledged.
+
 ### Directed text
 
 Use `send_message` with `MumbleMessage::TextMessage` to combine session, channel
@@ -75,13 +112,53 @@ and subtree selectors. Recipients are the union of allowed targets, including
 eligible listeners, without duplicates or sender echo. An empty room is not
 an error. A scoped denial can accompany delivery to other permitted targets.
 
+### Listening without moving
+
+`connection.set_listener(room, Some(0.5)).await?` requests a subscription or
+updates its linear gain. Zero resets the adjustment; `None` unsubscribes.
+Wait for `UserState` or `PermissionDenied`, not just enqueue success. Roster
+entries expose `listening_channels`; only the subscriber receives its
+`listening_gains`. Eligible channel text and context 3 audio stop on removal
+or loss of `LISTEN` (0x800). Restoring rights does not resubscribe.
+`max_listeners_per_channel` and `max_listened_channels_per_user` are optional
+server limits (omitted means unlimited, zero disables). Exceeding them gives
+`ChannelListenerLimit` or `UserListenerLimit`, respectively.
+
+### Whisper targets
+
+Call `connection.set_voice_target(id, targets).await?` with a vector of
+`proto::mumble::voice_target::Target` selectors. IDs 1 through 30 are local
+to the sending session. A new vector replaces the previous selection; an
+empty vector clears it. Queueing is not a server acknowledgement. Use
+`AudioHeader::Target(id)` for audio. Unknown IDs have no audience; 0 means
+normal room speech (including permitted links), 31 is loopback.
+
+Direct sessions and channel selectors form a union. `group` filters the
+channel audience by current configured group membership; `links` follows
+room links and `children` includes descendants. The server checks speaking
+and whisper rights, then sends one copy per eligible peer: direct context 2
+wins over channel context 1, then listener context 3 with its gain. Register
+again after reconnecting, using current session IDs.
+
 ### Control frames
 
 Both endpoints limit payloads to `0x7fffff` bytes, excluding the six-byte header.
 `MessageEnvelope::to_bytes` returns an error above this limit. After sync,
 `MumbleEvent::Unknown` preserves future type numbers and payload bytes.
 
+### Modern discovery
+
+`mumblers::discover(endpoint, timestamp, limit).await` queries one UDP socket
+address without login. The result is unauthenticated; the source and opaque
+stamp must match. `discovery = false` disables plaintext replies (default on).
+Only modern extended requests receive version, non-bot count, capacity and
+per-user bandwidth (zero for unspecified limits). Protected pings echo only
+the timestamp. Discovery is not a substitute for TLS verification.
+
 ### TLS
+
+Standalone `mumblersd` uses TLS but does not enforce client-certificate authentication.
+Embedded servers can supply a custom client-certificate verifier through rustls.
 
 Clients verify the server chain and hostname by default using OS trust roots on native
 builds and Web PKI roots on `wasm32`. The endpoint determines where TCP connects;

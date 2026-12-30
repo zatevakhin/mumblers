@@ -39,12 +39,12 @@ IDs refer to requirements in the six capability deltas; their C/S links identify
 
 ## 3. Remaining modern communication
 
-- [ ] 3.1 N1, V3: add modern discovery to `tests/server_udp.rs` and `tests/udp.rs`. Assert correlated type 1 response, actual non-bot counts and limits, disabled/minimal/malformed silence and no extended data on protected connectivity echo.
-- [ ] 3.2 R7, T1, V7: implement listener subscriptions. In `tests/integration_misc.rs` assert synchronization, limits, gain, context 3, permitted text and immediate revocation without changing membership.
-- [ ] 3.3 V7: complete whisper selection. In `tests/integration_voice.rs` assert direct/group/link/recursive recipients, context precedence, deduplication, reserved IDs, replacement, wire clear and disconnect cleanup on both transports.
-- [ ] 3.4 T3, T2: add typed RequestBlob and current-hash resolution. In `tests/client_state_updates.rs` assert inline/hash threshold, authorized retrieval and reset, stale reply rejection and 128 KiB boundary for comments, descriptions and textures.
-- [ ] 3.5 R8, T4: expose optional suggestions and scoped actions. In `tests/event_stream.rs` assert absence versus false, both version widths, no forced change and exactly one permitted invocation before removal. Document application-facing events alongside the API.
-- [ ] 3.6 T5: provide bounded opaque plugin exchange. In `tests/integration_misc.rs` assert real sender, exact bytes and ID, distinct live recipients only, no recipient list disclosure and isolation on malformed or excess traffic.
+- [x] 3.1 N1, V3: add modern discovery to `tests/server_udp.rs` and `tests/udp.rs`. Assert correlated type 1 response, actual non-bot counts and limits, disabled/minimal/malformed silence and no extended data on protected connectivity echo.
+- [x] 3.2 R7, T1, V7: implement listener subscriptions. In `tests/integration_misc.rs` assert synchronization, limits, gain, context 3, permitted text and immediate revocation without changing membership.
+- [x] 3.3 V7: complete whisper selection. In `tests/integration_voice.rs` assert direct/group/link/recursive recipients, context precedence, deduplication, reserved IDs, replacement, wire clear and disconnect cleanup on both transports.
+- [x] 3.4 T3, T2: add typed RequestBlob and current-hash resolution. In `tests/client_state_updates.rs` assert inline/hash threshold, authorized retrieval and reset, stale reply rejection and 128 KiB boundary for comments, descriptions and textures.
+- [x] 3.5 R8, T4: expose optional suggestions and scoped actions. In `tests/event_stream.rs` assert absence versus false, both version widths, no forced change and exactly one permitted invocation before removal. Document application-facing events alongside the API.
+- [x] 3.6 T5: provide bounded opaque plugin exchange. In `tests/integration_misc.rs` assert real sender, exact bytes and ID, distinct live recipients only, no recipient list disclosure and isolation on malformed or excess traffic.
 
 ## 4. Later registered operation and live administration
 

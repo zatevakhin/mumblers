@@ -35,6 +35,49 @@ pub mod server;
 pub mod state;
 mod udp;
 
+/// Query one configured modern UDP endpoint without opening a session.
+/// The result is unauthenticated; only the endpoint and timestamp are correlated.
+pub async fn discover(
+    endpoint: std::net::SocketAddr,
+    timestamp: u64,
+    limit: std::time::Duration,
+) -> std::io::Result<proto::mumble_udp::Ping> {
+    use prost::Message;
+    use proto::mumble_udp::Ping;
+    tokio::time::timeout(limit, async {
+        let socket = tokio::net::UdpSocket::bind(if endpoint.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        })
+        .await?;
+        socket.connect(endpoint).await?;
+        let mut query = vec![1];
+        Ping {
+            timestamp,
+            request_extended_information: true,
+            ..Default::default()
+        }
+        .encode(&mut query)?;
+        socket.send(&query).await?;
+        let mut buf = [0; 1024];
+        loop {
+            let n = socket.recv(&mut buf).await?;
+            if let [1, body @ ..] = &buf[..n] {
+                if let Ok(p) = Ping::decode(body) {
+                    if p.timestamp == timestamp
+                        && p.server_version_v2 != 0
+                        && !p.request_extended_information
+                    {
+                        return Ok(p);
+                    }
+                }
+            }
+        }
+    })
+    .await?
+}
+
 #[cfg(feature = "audio")]
 pub use audio::{
     AudioDecodeError, AudioEncodeError, AudioEncoder, AudioPlaybackManager, ReceivedAudioQueue,

@@ -7,7 +7,7 @@ and the exact 1.5.939 client/server. Default: five-second clean controls.
 --loss runs seconds 295 through 320, including the original 15 s loss window.
 --exercise continues on the same connections for ten seconds; --long drives
 the 30-minute schedule after both clean gates. Neither is task 1.12 acceptance.
-Set VOICE_EVIDENCE to a fresh private directory under /tmp for retained evidence.
+Set VOICE_EVIDENCE to a fresh private directory directly under /tmp or /dev/shm for retained evidence.
 """
 import contextlib
 import hashlib
@@ -35,15 +35,15 @@ FIXTURES = {
 
 def build(mode):
     if mode == '--long' and 'VOICE_EVIDENCE' not in os.environ:
-        raise RuntimeError('set VOICE_EVIDENCE to an empty private directory under /tmp')
+        raise RuntimeError('set VOICE_EVIDENCE to an empty private directory directly under /tmp or /dev/shm')
     messages = sp.check_output(['cargo', 'test', '--locked', '--features', 'audio',
                                 '--test', 'interop_voice', '--no-run', '--message-format=json'])
     binary, = [item['executable'] for item in map(json.loads, messages.splitlines())
                if item.get('executable') and item['target']['name'] == 'interop_voice']
     if 'VOICE_EVIDENCE' in os.environ:
         root = Path(os.environ['VOICE_EVIDENCE']).resolve(strict=True)
-        if root.parent != Path('/tmp') or root.stat().st_mode & 0o077 or any(root.iterdir()):
-            raise RuntimeError('requires fresh private directory under /tmp')
+        if root.parent not in (Path('/tmp'), Path('/dev/shm')) or root.stat().st_mode & 0o077 or any(root.iterdir()):
+            raise RuntimeError('requires fresh private directory directly under /tmp or /dev/shm')
         os.environ['VOICE_EVIDENCE'] = str(root)
         with (root / 'build.txt').open('x') as out:
             for args in [['git', 'rev-parse', 'HEAD'], ['git', 'status', '-sb'], ['rustc', '-Vv'],
@@ -141,11 +141,58 @@ def desktop(port, root, env, name):
                       f'mumble://{name}@127.0.0.1:{port}/{room}?version=1.5.939'], stderr=sp.DEVNULL)
         mic = stack.enter_context(open('in.fifo', 'wb', buffering=0))
         def record(filename):
-            output = stack.enter_context(open(Path(root) / filename, 'wb'))
+            # Append keeps the live recorder at EOF when we discard pre-roll.
+            output = stack.enter_context(open(Path(root) / filename, 'ab' if filename == 'output.raw' else 'wb'))
             return launch(['pacat', '--raw', '--rate=48000', '--channels=1', '--format=s16le',
                            '--latency-msec=20', '-r', '-d', 'playback.monitor'], stdout=output)
 
-        yield mic, record, bob
+        yield (mic, record, bob), (bob, pa, env)
+
+
+def wait_for_sound(audio, records, test, until):
+    baseline = {}
+    print('sound check', time.time_ns(), time.monotonic_ns(), flush=True)
+    pending = {}
+    while True:
+        for name, (app, pa, env) in audio.items():
+            recorder = records[name]
+            for role, proc in [('test', test), ('PulseAudio', pa), ('desktop', app), ('recorder', recorder)]:
+                if proc.poll() is not None:
+                    raise RuntimeError(f'{name} {role} exited ({proc.returncode}) at {time.monotonic_ns()}')
+            # One snapshot from this desktop's private server, including both stream lists.
+            try:
+                info = json.loads(sp.check_output(['pactl', '-f', 'json', 'list'], env=env,
+                                                  timeout=max(0, until - time.monotonic())))
+            except sp.TimeoutExpired as exc:
+                raise RuntimeError(f'{name} sound check timeout at {time.monotonic_ns()}: {pending}') from exc
+            except sp.CalledProcessError as exc:
+                raise RuntimeError(f'{name} sound check: pactl failed at {time.monotonic_ns()}') from exc
+
+            def routed(kind, device, target, proc):
+                indices = {d['index'] for d in info[device + 's'] if d['name'] == target}
+                return any(s[device] in indices and
+                           str(s['properties'].get('application.process.id')) == str(proc.pid)
+                           for s in info[kind])
+
+            size = (Path(env['HOME']) / 'output.raw').stat().st_size
+            if not routed('sink_inputs', 'sink', 'playback', app):
+                pending[name] = 'desktop not on playback'
+            elif not routed('source_outputs', 'source', 'playback.monitor', recorder):
+                pending[name] = 'recorder not on playback.monitor'
+            else:
+                if size <= baseline.get(name, size):
+                    pending[name] = f'recorder stalled at {size} bytes'
+                else:
+                    pending.pop(name, None)
+                baseline[name] = size
+                continue
+            baseline.pop(name, None)
+        if not pending:
+            print('sound ready', time.time_ns(), time.monotonic_ns(), baseline, flush=True)
+            return
+        time.sleep(min(.04, max(0, until - time.monotonic())))
+        if time.monotonic() >= until:
+            raise RuntimeError(f'sound check timeout at {time.monotonic_ns()}: {pending}')
 
 
 def feed(clients, inputs, frames, start=None):
@@ -189,31 +236,36 @@ def call(root, env, test, barrier, seconds):
     ports = dict(row.split() for row in Path('ready').read_text().splitlines())
     names = ['Bob'] if env['VOICE_PATH'] == 'A' else ['Bob', 'Tcp', 'Udp']
     with contextlib.ExitStack() as stack:
-        clients = {}
+        clients, audio = {}, {}
         for name in names:
             folder = Path(root) / name
             folder.mkdir(mode=0o700)
             with contextlib.chdir(folder):
-                clients[name] = stack.enter_context(desktop(int(ports[name]), str(folder), env, name))
+                clients[name], audio[name] = stack.enter_context(desktop(int(ports[name]), str(folder), env, name))
         time.sleep(1)
         # Prime the stock encoders, then let startup audio drain before
         # continuous warm-up. Never reuse a warm-up marker for scoring.
         feed(clients, {}, 50)
         time.sleep(6)
+        records = {name: record('output.raw') for name, (_, record, _) in clients.items()}
         feed(clients, {}, 150)
         feed(clients, {name: Path(name + '.warm').read_bytes() for name in names}, 50)
+        # Rust can send as soon as it sees settled. Keep the same recorders
+        # attached across that boundary; never trim after releasing the sender.
+        wait_for_sound(audio, records, test, time.monotonic() + 4)
+        for name in names:
+            os.truncate(Path(name) / 'output.raw', 0)
         Path('settled').touch()
         until = time.monotonic() + 6
         while not Path('go').exists():
             if time.monotonic() > until:
                 raise RuntimeError('stock clients not ready')
             time.sleep(.002)
-        records = [record('output.raw') for _, record, _ in clients.values()]
         inputs = {name: Path(name + '.raw').read_bytes() for name in names}
         feed(clients, inputs, 280)
-        if any(record.poll() is not None for record in records):
+        if any(record.poll() is not None for record in records.values()):
             raise RuntimeError('sink lost')
-        for recorder in records:
+        for recorder in records.values():
             recorder.terminate()
             recorder.wait(timeout=3)
         for name in ['Alice'] + names:

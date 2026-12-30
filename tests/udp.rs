@@ -17,6 +17,52 @@ fn test_udp_ping_encoding_decoding() {
     assert_eq!(original_ping.timestamp, decoded_ping.timestamp);
 }
 
+#[tokio::test]
+async fn discovery_correlates_endpoint_type_and_timestamp() {
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = peer.local_addr().unwrap();
+    let responder = async {
+        let mut buf = [0; 128];
+        let (n, from) = peer.recv_from(&mut buf).await.unwrap();
+        assert_eq!(buf[0], 1);
+        let q = Ping::decode(&buf[1..n]).unwrap();
+        assert!(q.request_extended_information);
+        assert_eq!(q.timestamp, 0);
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for (src, tag, timestamp, user_count) in [
+            (&other, 1, 0, 9),
+            (&peer, 0, 0, 8),
+            (&peer, 1, 1, 7),
+            (&peer, 1, 0, 6),
+        ] {
+            let mut out = vec![tag];
+            Ping {
+                timestamp,
+                user_count,
+                server_version_v2: 1 << 48,
+                ..Default::default()
+            }
+            .encode(&mut out)
+            .unwrap();
+            src.send_to(&out, from).await.unwrap();
+        }
+    };
+    let (result, ()) = tokio::join!(mumblers::discover(addr, 0, WAIT), responder);
+    assert_eq!(result.unwrap().user_count, 6);
+    let (port, _server) = common::start_server_with_config(mumblers::server::ServerConfig {
+        discovery: false,
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(
+        mumblers::discover(([127, 0, 0, 1], port).into(), 7, Duration::from_millis(150))
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::TimedOut
+    );
+}
+
 #[test]
 fn test_udp_audio_encoding_decoding() {
     let original_audio = Audio {

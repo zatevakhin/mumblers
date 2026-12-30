@@ -63,6 +63,7 @@ type Observer = tokio::sync::oneshot::Sender<JoinOutcome>;
 struct Joins {
     // Count even unobserved/expired submissions: a delayed refusal has no ID.
     rooms: std::collections::HashMap<u32, RoomWaiters>,
+    moves: std::collections::HashSet<(u32, u32)>,
 }
 #[derive(Default)]
 struct RoomWaiters {
@@ -88,7 +89,14 @@ impl Joins {
     fn denied(&mut self, session: u32, d: PermissionDenied) {
         use crate::proto::mumble::permission_denied::DenyType;
         let Some(room) = d.channel_id else { return };
+        if let Some(subject) = d.session.filter(|id| *id != session) {
+            self.moves.remove(&(subject, room));
+            return;
+        }
+        // Some peers identify the caller rather than the subject. Until the
+        // competing move resolves, only a roster observation is conclusive.
         if d.session != Some(session)
+            || self.moves.iter().any(|&(_, dest)| dest == room)
             || !(d.permission == Some(4) || d.r#type == Some(DenyType::ChannelFull as i32))
         {
             return;
@@ -162,6 +170,8 @@ pub enum MumbleEvent {
     PermissionDenied(PermissionDenied),
     PermissionQuery(crate::proto::mumble::PermissionQuery),
     ServerConfig(crate::proto::mumble::ServerConfig),
+    ContextActionModify(crate::proto::mumble::ContextActionModify),
+    PluginDataTransmission(crate::proto::mumble::PluginDataTransmission),
     SuggestConfig(crate::proto::mumble::SuggestConfig),
     /// Connection was lost or timed out.
     Disconnected {
@@ -409,6 +419,9 @@ impl MumbleConnection {
                     state.merge_policy(&sc);
                     let _ = self.event_tx.send(MumbleEvent::ServerConfig(sc));
                 }
+                MumbleMessage::ContextActionModify(change) => {
+                    apply_action(&self.shared_state, &self.event_tx, change).await
+                }
                 MumbleMessage::SuggestConfig(advice) => {
                     self.shared_state.lock().await.suggestions = Some(advice);
                     let _ = self.event_tx.send(MumbleEvent::SuggestConfig(advice));
@@ -416,6 +429,9 @@ impl MumbleConnection {
                 MumbleMessage::Authenticate(_)
                 | MumbleMessage::Ping(_)
                 | MumbleMessage::UdpTunnel(_)
+                | MumbleMessage::PluginDataTransmission(_)
+                | MumbleMessage::ContextAction(_)
+                | MumbleMessage::RequestBlob(_)
                 | MumbleMessage::VoiceTarget(_)
                 | MumbleMessage::Unknown(_) => {
                     // Ignore other handshake-time messages for now.
@@ -460,10 +476,19 @@ impl MumbleConnection {
         message: crate::messages::MumbleMessage,
     ) -> Result<(), MumbleError> {
         self.ensure_connected().await?;
+        if matches!(&message,MumbleMessage::PluginDataTransmission(p) if !p.valid_request()) {
+            return Err(MumbleError::Protocol(
+                "invalid plugin data or audience".into(),
+            ));
+        }
         if let Some(policy) = &self.shared_state.lock().await.server_config {
             match &message {
                 MumbleMessage::TextMessage(tm) => policy.check_text(&tm.message),
                 MumbleMessage::UserState(us) => policy.check_user(us),
+                MumbleMessage::ChannelState(ch) => ch
+                    .description
+                    .as_deref()
+                    .map_or(Ok(()), |text| policy.check_blob(text)),
                 _ => Ok(()),
             }
             .map_err(|reason| MumbleError::Protocol(reason.into()))?;
@@ -504,6 +529,57 @@ impl MumbleConnection {
             ..Default::default()
         }))
         .await
+    }
+
+    /// Request current profile or channel objects. Inspect the snapshot after the reply.
+    pub async fn request_blobs(
+        &self,
+        request: crate::proto::mumble::RequestBlob,
+    ) -> Result<(), MumbleError> {
+        self.send_message(MumbleMessage::RequestBlob(request)).await
+    }
+
+    /// Replace a session-local whisper target (1..=30); an empty vector clears it.
+    /// Success means queued, not acknowledged by the server.
+    pub async fn set_voice_target(
+        &self,
+        id: u32,
+        targets: Vec<crate::proto::mumble::voice_target::Target>,
+    ) -> Result<(), MumbleError> {
+        if !(1..=30).contains(&id) {
+            return Err(MumbleError::Channel(
+                "voice target must be 1 through 30".into(),
+            ));
+        }
+        self.send_message(MumbleMessage::VoiceTarget(
+            crate::proto::mumble::VoiceTarget {
+                id: Some(id),
+                targets,
+            },
+        ))
+        .await
+    }
+
+    /// Subscribe without moving, update a gain, or unsubscribe with `None`.
+    /// A zero adjustment resets the gain. Observe UserState or PermissionDenied.
+    pub async fn set_listener(&self, channel: u32, gain: Option<f32>) -> Result<(), MumbleError> {
+        self.require_channel(channel).await?;
+        let mut delta = UserState::default();
+        if let Some(value) = gain {
+            if !value.is_finite() || value < 0. {
+                return Err(MumbleError::Channel("invalid listener gain".into()));
+            }
+            delta.listening_channel_add.push(channel);
+            delta.listening_volume_adjustment.push(
+                crate::proto::mumble::user_state::VolumeAdjustment {
+                    listening_channel: Some(channel),
+                    volume_adjustment: Some(value),
+                },
+            );
+        } else {
+            delta.listening_channel_remove.push(channel);
+        }
+        self.send_message(MumbleMessage::UserState(delta)).await
     }
 
     /// Submit a join without waiting for a remote decision.
@@ -1149,163 +1225,175 @@ async fn connection_loop(
     tokio::pin!(playout);
     let mut joins = Joins::default();
     let self_id = state.lock().await.session_id;
+    // Race each iteration, including any in-flight write, against the same
+    // shutdown and pong deadline. Cancellation always drops the entire stream.
     let exit_reason = loop {
-        tokio::select! {
-            _ = &mut playout => unreachable!(),
-            _ = &mut deadline => break ConnectionLoopExit::abnormal("ping timeout"),
-            _ = ticker.tick() => {
-                if send_ping_internal(&mut writer, &state).await.is_err() {
-                    break ConnectionLoopExit::abnormal("failed to send ping");
-                }
-            }
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(ConnectionCommand::Ping) => {
+        let step = async {
+            Some(loop {
+                tokio::select! {
+                    _ = &mut playout => unreachable!(),
+
+                    _ = ticker.tick() => {
                         if send_ping_internal(&mut writer, &state).await.is_err() {
                             break ConnectionLoopExit::abnormal("failed to send ping");
                         }
                     }
-                    Some(ConnectionCommand::Audio(packet)) => {
-                        let route=state.lock().await.voice_route();
-                        match (route,udp_tunnel.as_ref()) {
-                            (None,_) => continue,
-                            (Some(VoiceRoute::Udp),Some(tunnel)) => {
-                                if tunnel.send_audio(packet).await.is_err() {
-                                    break ConnectionLoopExit::abnormal("UDP task stopped");
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            Some(ConnectionCommand::Ping) => {
+                                if send_ping_internal(&mut writer, &state).await.is_err() {
+                                    break ConnectionLoopExit::abnormal("failed to send ping");
                                 }
                             }
-                            _ => {
-                                let mut raw=vec![0];
-                                raw.extend(packet.into_proto().encode_to_vec());
-                                let msg=MumbleMessage::UdpTunnel(raw);
-                                if !matches!(timeout(Duration::from_secs(2),crate::messages::write_message(&mut writer,&msg)).await,Ok(Ok(()))) {
-                                    break ConnectionLoopExit::abnormal("voice tunnel write failed");
+                            Some(ConnectionCommand::Audio(packet)) => {
+                                let route=state.lock().await.voice_route();
+                                match (route,udp_tunnel.as_ref()) {
+                                    (None,_) => continue,
+                                    (Some(VoiceRoute::Udp),Some(tunnel)) => {
+                                        if tunnel.send_audio(packet).await.is_err() {
+                                            break ConnectionLoopExit::abnormal("UDP task stopped");
+                                        }
+                                    }
+                                    _ => {
+                                        let mut raw=vec![0];
+                                        raw.extend(packet.into_proto().encode_to_vec());
+                                        let msg=MumbleMessage::UdpTunnel(raw);
+                                        if !matches!(timeout(Duration::from_secs(2),crate::messages::write_message(&mut writer,&msg)).await,Ok(Ok(()))) {
+                                            break ConnectionLoopExit::abnormal("voice tunnel write failed");
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                     Some(ConnectionCommand::Message(message,observer)) => {
-                          if message.kind==TcpMessageKind::UserState {
-                              if let Ok(request)=UserState::decode(message.payload.as_slice()) {
-                                  if request.session.is_none() || request.session==self_id {
-                                      if let Some(room)=request.channel_id {joins.sent(room,observer);}
+                             Some(ConnectionCommand::Message(message,observer)) => {
+                                  if message.kind==TcpMessageKind::UserState {
+                                      if let Ok(request)=UserState::decode(message.payload.as_slice()) {
+                                          if request.session.is_none() || request.session==self_id {
+                                              if let Some(room)=request.channel_id {joins.sent(room,observer);}
+                                          } else if let (Some(subject),Some(room))=(request.session,request.channel_id){
+                                              joins.moves.insert((subject,room));
+                                          }
+                                      }
+                                  }
+                                  if message.kind.as_id() == 1 && !state.lock().await.opus_available() {continue;}
+                                  if let Err(err) = message.write_to(&mut writer).await {
+                                       tracing::warn!("failed to send message: {err}");
+                                       break ConnectionLoopExit::abnormal("failed to send message");
                                   }
                               }
-                          }
-                          if message.kind.as_id() == 1 && !state.lock().await.opus_available() {continue;}
-                          if let Err(err) = message.write_to(&mut writer).await {
-                               tracing::warn!("failed to send message: {err}");
-                               break ConnectionLoopExit::abnormal("failed to send message");
-                          }
-                      }
-                    None => break ConnectionLoopExit::Local,
-                }
-            }
-            resync = resync_rx.recv() => {
-                if resync.is_some() {
-                    if let Err(err) = send_cryptsetup_request(&mut writer).await {
-                        tracing::warn!("failed to request UDP resync: {err}");
-                        break ConnectionLoopExit::abnormal("failed to request UDP resync");
+                            None => break ConnectionLoopExit::Local,
+                        }
                     }
-                }
-            }
-            inbound = inbound_rx.recv() => {
-                match inbound {
-                    Some(Ok(envelope)) => {
-                        let conn_session={
-                            let mut guard=state.lock().await;
-                            guard.local_ping.tcp_packets=Some(guard.local_ping.tcp_packets.unwrap_or(0).saturating_add(1));
-                            guard.session_id
-                        };
-                        if envelope.kind==TcpMessageKind::UserRemove {
-                            if let Ok(removal)=UserRemove::decode(envelope.payload.as_slice()) {
-                                if Some(removal.session)==self_id {
-                                    let cause=if removal.ban==Some(true){"banned"}else if removal.actor.is_some(){"kicked"}else{"removed"};
-                                    let _=event_tx.send(MumbleEvent::UserRemove(removal));
-                                    break ConnectionLoopExit::abnormal(cause);
-                                }
+                    resync = resync_rx.recv() => {
+                        if resync.is_some() {
+                            if let Err(err) = send_cryptsetup_request(&mut writer).await {
+                                tracing::warn!("failed to request UDP resync: {err}");
+                                break ConnectionLoopExit::abnormal("failed to request UDP resync");
                             }
                         }
-                        if envelope.kind==TcpMessageKind::PermissionQuery {
-                            if let Ok(query)=crate::proto::mumble::PermissionQuery::decode(envelope.payload.as_slice()) {
-                                let mut guard=state.lock().await;
-                                let mut refresh=std::collections::BTreeSet::new();
-                                if query.flush==Some(true){
-                                    refresh.extend(guard.channel_permissions.keys().copied());refresh.insert(0);
-                                    if let Some(room)=guard.session_id.and_then(|id|guard.user_channel(id)){refresh.insert(room);}
-                                    guard.channel_permissions.clear();guard.permissions=None;
+                    }
+                    inbound = inbound_rx.recv() => {
+                        match inbound {
+                            Some(Ok(envelope)) => {
+                                let conn_session={
+                                    let mut guard=state.lock().await;
+                                    guard.local_ping.tcp_packets=Some(guard.local_ping.tcp_packets.unwrap_or(0).saturating_add(1));
+                                    guard.session_id
+                                };
+                                if envelope.kind==TcpMessageKind::UserRemove {
+                                    if let Ok(removal)=UserRemove::decode(envelope.payload.as_slice()) {
+                                        if Some(removal.session)==self_id {
+                                            let cause=if removal.ban==Some(true){"banned"}else if removal.actor.is_some(){"kicked"}else{"removed"};
+                                            let _=event_tx.send(MumbleEvent::UserRemove(removal));
+                                            break ConnectionLoopExit::abnormal(cause);
+                                        }
+                                    }
                                 }
-                                if let (Some(id),Some(mask))=(query.channel_id,query.permissions){
-                                    guard.channel_permissions.insert(id,mask);refresh.remove(&id);
-                                    if id==0{guard.permissions=Some(mask.into());}
+                                if envelope.kind==TcpMessageKind::PermissionQuery {
+                                    if let Ok(query)=crate::proto::mumble::PermissionQuery::decode(envelope.payload.as_slice()) {
+                                        let mut guard=state.lock().await;
+                                        let mut refresh=std::collections::BTreeSet::new();
+                                        if query.flush==Some(true){
+                                            refresh.extend(guard.channel_permissions.keys().copied());refresh.insert(0);
+                                            if let Some(room)=guard.session_id.and_then(|id|guard.user_channel(id)){refresh.insert(room);}
+                                            guard.channel_permissions.clear();guard.permissions=None;
+                                        }
+                                        if let (Some(id),Some(mask))=(query.channel_id,query.permissions){
+                                            guard.channel_permissions.insert(id,mask);refresh.remove(&id);
+                                            if id==0{guard.permissions=Some(mask.into());}
+                                        }
+                                        let _=event_tx.send(MumbleEvent::PermissionQuery(query));
+                                        drop(guard);
+                                        for id in refresh {if crate::messages::write_message(&mut writer,&permission_request(id)).await.is_err(){break;}}
+                                        continue;
+                                    }
                                 }
-                                let _=event_tx.send(MumbleEvent::PermissionQuery(query));
-                                drop(guard);
-                                for id in refresh {if crate::messages::write_message(&mut writer,&permission_request(id)).await.is_err(){break;}}
-                                continue;
-                            }
-                        }
-                        if envelope.kind==TcpMessageKind::Ping {
-                            if let Ok(ping)=crate::proto::mumble::Ping::decode(envelope.payload.as_slice()) {
-                                let round_trip_ms=apply_latency_metrics(&mut *state.lock().await,&ping);
-                                if round_trip_ms.is_some(){deadline.as_mut().reset(tokio::time::Instant::now()+pong_timeout);}
-                                let _=event_tx.send(MumbleEvent::Ping{message:ping,round_trip_ms});
-                                continue;
-                            }
-                        }
-                        tracing::info!(
-                            conn_session,
-                            kind = ?envelope.kind,
-                            "client: envelope received"
-                        );
-                        if let Some(update) = handle_inbound_message(
-                            envelope,
-                            &mut joins,
-                            &state,
-                            &event_tx,
-                            #[cfg(feature = "audio")] playback.as_ref(),
-                            &udp_ready,
-                        )
-                        .await
-                        {
-                            if let Err(reason) = handle_crypt_update(
-                                 update,
-                                 &state,
-                                 &event_tx,
-                                &udp_options,
-                                &mut udp_tunnel,
-                                &udp_ready,
-                                &mut writer,
-                                &resync_tx,
-                                udp_resync_interval,
-                                 #[cfg(feature = "audio")]
-                                 playback.clone(),
-                             )
-                             .await
-                             {
-                                 break ConnectionLoopExit::abnormal(reason);
+                                if envelope.kind==TcpMessageKind::Ping {
+                                    if let Ok(ping)=crate::proto::mumble::Ping::decode(envelope.payload.as_slice()) {
+                                        let round_trip_ms=apply_latency_metrics(&mut *state.lock().await,&ping);
+                                        let _=event_tx.send(MumbleEvent::Ping{message:ping,round_trip_ms});
+                                        if round_trip_ms.is_some(){return None;}
+                                        continue;
+                                    }
+                                }
+                                tracing::info!(
+                                    conn_session,
+                                    kind = ?envelope.kind,
+                                    "client: envelope received"
+                                );
+                                if let Some(update) = handle_inbound_message(
+                                    envelope,
+                                    &mut joins,
+                                    &state,
+                                    &event_tx,
+                                    #[cfg(feature = "audio")] playback.as_ref(),
+                                    &udp_ready,
+                                )
+                                .await
+                                {
+                                    if let Err(reason) = handle_crypt_update(
+                                         update,
+                                         &state,
+                                         &event_tx,
+                                        &udp_options,
+                                        &mut udp_tunnel,
+                                        &udp_ready,
+                                        &mut writer,
+                                        &resync_tx,
+                                        udp_resync_interval,
+                                         #[cfg(feature = "audio")]
+                                         playback.clone(),
+                                     )
+                                     .await
+                                     {
+                                         break ConnectionLoopExit::abnormal(reason);
+                                     }
+                                 }
                              }
-                         }
-                     }
-                    Some(Err(err)) => {
-                        let conn_session = {
-                            let guard = state.lock().await;
-                            guard.session_id
-                        };
-                        tracing::warn!(
-                            conn_session,
-                            error = ?err,
-                            "client: read_envelope failed, terminating connection loop"
-                        );
-                        break ConnectionLoopExit::abnormal("tcp read failed");
+                            Some(Err(err)) => {
+                                let conn_session = {
+                                    let guard = state.lock().await;
+                                    guard.session_id
+                                };
+                                tracing::warn!(
+                                    conn_session,
+                                    error = ?err,
+                                    "client: read_envelope failed, terminating connection loop"
+                                );
+                                break ConnectionLoopExit::abnormal("tcp read failed");
+                            }
+                            None => break ConnectionLoopExit::abnormal("tcp reader stopped"),
+                        }
                     }
-                    None => break ConnectionLoopExit::abnormal("tcp reader stopped"),
                 }
-            }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break ConnectionLoopExit::Local;
-                }
+            })
+        };
+        tokio::select! {
+            biased;
+            _=shutdown.changed()=>break ConnectionLoopExit::Local,
+            _=&mut deadline=>break ConnectionLoopExit::abnormal("ping timeout"),
+            result=step=>match result {
+                Some(reason)=>break reason,
+                None=>deadline.as_mut().reset(tokio::time::Instant::now()+pong_timeout),
             }
         }
     };
@@ -1397,8 +1485,10 @@ async fn handle_inbound_message(
         Ok(MumbleMessage::ServerSync(sync)) => {
             {
                 let mut guard = state.lock().await;
+                if guard.session_id != sync.session {
+                    return None;
+                }
                 guard.is_connected = true;
-                guard.session_id = sync.session;
                 guard.max_bandwidth = sync.max_bandwidth;
                 guard.welcome_text = sync.welcome_text.clone();
                 guard.permissions = sync.permissions;
@@ -1432,6 +1522,9 @@ async fn handle_inbound_message(
                     "client: received user state"
                 );
                 apply_user_state_update(&mut guard, &message);
+                if let (Some(id), Some(room)) = (message.session, message.channel_id) {
+                    joins.moves.remove(&(id, room));
+                }
                 if message.session.is_some() && message.session == conn_session {
                     if let Some(room) = message.channel_id {
                         joins.observed(room);
@@ -1482,6 +1575,9 @@ async fn handle_inbound_message(
         Ok(MumbleMessage::UserRemove(message)) => {
             {
                 let mut guard = state.lock().await;
+                joins
+                    .moves
+                    .retain(|(subject, _)| *subject != message.session);
                 apply_user_remove_update(&mut guard, &message);
             }
             #[cfg(feature = "audio")]
@@ -1517,6 +1613,19 @@ async fn handle_inbound_message(
             .await
             {
                 tracing::warn!("failed to handle tunneled udp payload: {err}");
+            }
+            None
+        }
+        Ok(MumbleMessage::ContextActionModify(change)) => {
+            apply_action(state, event_tx, change).await;
+            None
+        }
+        Ok(MumbleMessage::PluginDataTransmission(data)) => {
+            if data.valid_content()
+                && data.sender_session.is_some()
+                && data.receiver_sessions.is_empty()
+            {
+                let _ = event_tx.send(MumbleEvent::PluginDataTransmission(data));
             }
             None
         }
@@ -1585,6 +1694,24 @@ fn update_udp_state_with_cryptsetup(
         (None, None, None) => Some(CryptUpdate::Request),
         _ => None,
     }
+}
+
+async fn apply_action(
+    state: &Arc<Mutex<ClientState>>,
+    events: &tokio::sync::broadcast::Sender<MumbleEvent>,
+    change: crate::proto::mumble::ContextActionModify,
+) {
+    let mut state = state.lock().await;
+    match change.operation.unwrap_or(0) {
+        0 if !change.action.is_empty() => {
+            state.actions.insert(change.action.clone(), change.clone());
+        }
+        1 => {
+            state.actions.remove(&change.action);
+        }
+        _ => return,
+    }
+    let _ = events.send(MumbleEvent::ContextActionModify(change));
 }
 
 async fn apply_channel_state_update(state: &Arc<Mutex<ClientState>>, message: &ChannelState) {

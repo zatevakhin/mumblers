@@ -69,13 +69,76 @@ impl Drop for Permit {
 /// Handle returned by [`MumbleServer::serve`] to trigger graceful shutdown.
 #[derive(Clone)]
 pub struct ShutdownHandle {
+    state: std::sync::Weak<ServerState>,
     tx: watch::Sender<bool>,
     completion: watch::Receiver<Option<Result<(), String>>>,
     local_addr: SocketAddr,
     udp_addr: SocketAddr,
 }
 
+/// One validated invocation. The caller comes from the authenticated connection.
+#[derive(Debug, Clone)]
+pub struct Invocation {
+    pub caller: u32,
+    pub request: crate::proto::mumble::ContextAction,
+}
+
 impl ShutdownHandle {
+    /// Register a named action and its required target permission mask (root for server).
+    pub async fn add_action(
+        &self,
+        action: crate::proto::mumble::ContextActionModify,
+        required: u32,
+    ) -> Result<tokio::sync::mpsc::Receiver<Invocation>, &'static str> {
+        let state = self.state.upgrade().ok_or("server stopped")?;
+        let _roster = state.roster.lock().await;
+        if action.action.is_empty()
+            || action.text.as_deref().is_none_or(str::is_empty)
+            || !matches!(action.context, Some(1..=7))
+            || action.operation.unwrap_or(0) != 0
+        {
+            return Err("invalid action");
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let mut actions = state.actions.write().await;
+        if actions.contains_key(&action.action) {
+            return Err("action already registered");
+        }
+        actions.insert(
+            action.action.clone(),
+            state::Action {
+                info: action.clone(),
+                required,
+                tx,
+            },
+        );
+        drop(actions);
+        state
+            .broadcast_except(
+                0,
+                crate::messages::MumbleMessage::ContextActionModify(action),
+            )
+            .await;
+        Ok(rx)
+    }
+    /// Stop accepting invocations and notify connected clients.
+    pub async fn remove_action(&self, id: &str) -> bool {
+        let Some(state) = self.state.upgrade() else {
+            return false;
+        };
+        let _roster = state.roster.lock().await;
+        let Some(mut action) = state.actions.write().await.remove(id) else {
+            return false;
+        };
+        action.info.operation = Some(1);
+        state
+            .broadcast_except(
+                0,
+                crate::messages::MumbleMessage::ContextActionModify(action.info),
+            )
+            .await;
+        true
+    }
     /// Return the address that the TCP listener successfully bound.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
@@ -152,7 +215,7 @@ impl MumbleServer {
         cfg.udp_bind_port = udp_port;
 
         cfg.bind_port = local_addr.port();
-        let state = ServerState::new(cfg)?;
+        let state = Arc::new(ServerState::new(cfg)?);
         state
             .ensure_udp_bound(&state.cfg.bind_host, udp_port)
             .await?;
@@ -165,6 +228,7 @@ impl MumbleServer {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (done, completion) = watch::channel(None);
         let handle = ShutdownHandle {
+            state: Arc::downgrade(&state),
             completion,
             tx: shutdown_tx,
             local_addr,
@@ -172,7 +236,10 @@ impl MumbleServer {
         };
 
         tokio::spawn(async move {
+            let udp = state.udp.clone();
             let result = Self::accept_loop(listener, self.tls, state, shutdown_rx).await;
+            // An action may retain the shared state beyond the accept loop.
+            udp.lock().await.take();
             done.send_replace(Some(result));
         });
 
@@ -182,12 +249,12 @@ impl MumbleServer {
     async fn accept_loop(
         listener: TcpListener,
         tls: Arc<TlsServerConfig>,
-        state: ServerState,
+        state: Arc<ServerState>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<(), String> {
         let pending = Arc::new(std::sync::Mutex::new(Pending::default()));
         let mut sessions = tokio::task::JoinSet::new();
-        let udp = conn::receive_udp(state.clone());
+        let udp = conn::receive_udp((*state).clone());
         tokio::pin!(udp);
         let result = loop {
             tokio::select! {
@@ -200,7 +267,7 @@ impl MumbleServer {
                 accepted=listener.accept()=>{
                     let (sock,peer)=match accepted {Ok(pair)=>pair,Err(e)=>break Err(format!("TCP listener: {e}"))};
                     let Some(permit)=Permit::acquire(&pending,&state.cfg,peer.ip()) else{continue};
-                    let tls=tls.clone();let state=state.clone();
+                    let tls=tls.clone();let state=(*state).clone();
                     sessions.spawn(async move {
                         if let Err(err)=conn::handle_connection(sock,peer,tls,state,permit).await {tracing::debug!(%peer,error=?err,"connection closed");}
                     });
@@ -220,6 +287,80 @@ mod tests {
     use std::io::ErrorKind;
     use tokio::net::{TcpStream, UdpSocket};
     use tokio_rustls::rustls;
+
+    #[tokio::test]
+    async fn ruling_shutdown_with_state_holder() {
+        let h = MumbleServer::new(
+            ServerConfig {
+                bind_port: 0,
+                udp_bind_port: 0,
+                ..Default::default()
+            },
+            test_tls(),
+        )
+        .serve()
+        .await
+        .unwrap();
+        let held = h.state.upgrade().unwrap();
+        let roster = held.roster.lock().await;
+        h.stop().await.unwrap();
+        let _socket = UdpSocket::bind(h.udp_addr()).await.unwrap();
+        drop(roster);
+    }
+
+    #[tokio::test]
+    async fn ruling_description_during_login() {
+        let server = MumbleServer::new(
+            ServerConfig {
+                bind_port: 0,
+                udp_bind_port: 0,
+                ..Default::default()
+            },
+            test_tls(),
+        )
+        .serve()
+        .await
+        .unwrap();
+        let state = server.state.upgrade().unwrap();
+        let cut = state.roster.lock().await;
+        let mut client = crate::MumbleConnection::new(
+            crate::ConnectionConfig::builder("127.0.0.1")
+                .port(server.local_addr().port())
+                .username("reader")
+                .accept_invalid_certs(true)
+                .build(),
+        );
+        let mut events = client.subscribe_events();
+        let login = tokio::spawn(async move {
+            client.connect().await.unwrap();
+            client
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !matches!(
+                events.recv().await.unwrap(),
+                crate::MumbleEvent::ChannelState(_)
+            ) {}
+        })
+        .await
+        .unwrap();
+        state.set_description(0, "new".into()).await;
+        drop(cut);
+        let client = login.await.unwrap();
+        assert_eq!(
+            client
+                .state()
+                .await
+                .channels
+                .lock()
+                .await
+                .get(0)
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("new")
+        );
+        server.stop().await.unwrap();
+    }
 
     fn test_tls() -> Arc<rustls::ServerConfig> {
         let cert = generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();

@@ -74,6 +74,21 @@ fn isolated_daemon_init_and_overrides() {
         );
     }
     let config = root.join("mumblers.toml");
+    let certificate = root.join("certs/mumblers.crt");
+    let key = root.join("certs/mumblers.key");
+    let original = [&certificate, &key, &config].map(|p| fs::read(p).unwrap());
+    fs::create_dir(root.join("blocked")).unwrap();
+    assert!(
+        !run(&["config", "--init", "--force", "--path", "blocked"], "0")
+            .status
+            .success()
+    );
+    assert!(
+        original == [&certificate, &key, &config].map(|p| fs::read(p).unwrap()),
+        "failed replacement changed identity"
+    );
+    assert_eq!(fs::read_dir(root.join("certs")).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 3);
     let contents = fs::read_to_string(&config).unwrap();
     assert!(contents.contains("127.0.0.1"));
     let password = format!("{:x}", rand::random::<u128>());

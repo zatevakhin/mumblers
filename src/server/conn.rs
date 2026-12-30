@@ -104,7 +104,7 @@ pub(super) async fn handle_connection(
     }
     let (reader, writer) = tokio::io::split(tls);
     let (tx, rx) = mpsc::channel(CONN_QUEUE_CAPACITY);
-    _state.register_conn(session, tx.clone()).await;
+    let stalled = _state.register_writer(session, tx.clone()).await;
     drop(roster);
     let output = write_session(writer, rx, session);
     tokio::pin!(output);
@@ -115,7 +115,7 @@ pub(super) async fn handle_connection(
             let _=tokio::time::timeout(Duration::from_secs(1),output).await;
             result
         }
-        _=&mut output=>{
+        _=async {tokio::select!{ _=&mut output=>{}, Ok(())=stalled=>{} }}=>{
             let _roster=_state.roster.lock().await;
             _state.remove_user(session).await;
             _state.broadcast_except(session,MumbleMessage::UserRemove(UserRemove{session,..Default::default()})).await;
@@ -166,7 +166,7 @@ async fn read_session(
                 let _ = _state
                     .broadcast_except(session, MumbleMessage::UserRemove(remove.clone()))
                     .await;
-                let _ = writer_tx.send(MumbleMessage::UserRemove(remove)).await;
+                let _ = writer_tx.try_send(MumbleMessage::UserRemove(remove));
                 _state.remove_user(session).await;
 
                 return Ok(());
@@ -253,7 +253,10 @@ async fn read_session(
                 }
             }
             Ok(MumbleMessage::Authenticate(auth)) => {
-                let groups = _state.replace_tokens(session, &auth.tokens).await;
+                let groups = {
+                    let _roster = _state.roster.lock().await;
+                    _state.replace_tokens(session, &auth.tokens).await
+                };
                 _state
                     .send_to(
                         session,
@@ -292,6 +295,107 @@ async fn read_session(
                     }
                 }
             }
+            Ok(MumbleMessage::ContextAction(request)) => _state.invoke(session, request).await,
+            Ok(MumbleMessage::PluginDataTransmission(data)) => _state.plugin(session, data).await,
+            Ok(MumbleMessage::RequestBlob(request)) => {
+                use std::collections::HashSet;
+                let comments: HashSet<_> = request.session_comment.into_iter().collect();
+                let textures: HashSet<_> = request.session_texture.into_iter().collect();
+                for &id in comments.union(&textures) {
+                    let Some(user) = _state.user_info(id).await else {
+                        continue;
+                    };
+                    if _state
+                        .permissions(session, user.channel_id)
+                        .await
+                        .unwrap_or_default()
+                        & 2
+                        == 0
+                    {
+                        continue;
+                    }
+                    let reply = crate::proto::mumble::UserState {
+                        session: Some(id),
+                        comment: comments
+                            .contains(&id)
+                            .then_some(user.comment)
+                            .flatten()
+                            .filter(|v| v.len() >= 128),
+                        texture: textures
+                            .contains(&id)
+                            .then_some(user.texture)
+                            .flatten()
+                            .filter(|v| v.len() >= 128),
+                        ..Default::default()
+                    };
+                    if reply.comment.is_some() || reply.texture.is_some() {
+                        _state
+                            .send_to(session, MumbleMessage::UserState(reply))
+                            .await;
+                    }
+                }
+                for id in request
+                    .channel_description
+                    .into_iter()
+                    .collect::<HashSet<_>>()
+                {
+                    if _state.permissions(session, id).await.unwrap_or_default() & 2 == 0 {
+                        continue;
+                    }
+                    if let Some(text) = _state
+                        .channel_info(id)
+                        .await
+                        .and_then(|ch| ch.description)
+                        .filter(|v| v.len() >= 128)
+                    {
+                        _state
+                            .send_to(
+                                session,
+                                MumbleMessage::ChannelState(ChannelState {
+                                    channel_id: Some(id),
+                                    description: Some(text),
+                                    ..Default::default()
+                                }),
+                            )
+                            .await;
+                    }
+                }
+            }
+            Ok(MumbleMessage::ChannelState(mut change)) => {
+                let _roster = _state.roster.lock().await;
+                let (Some(id), Some(text)) = (change.channel_id.take(), change.description.take())
+                else {
+                    continue;
+                };
+                if change != ChannelState::default()
+                    || _state.permissions(session, id).await.unwrap_or_default() & 1 == 0
+                    || _state.cfg.policy().check_blob(&text).is_err()
+                {
+                    _state
+                        .send_to(
+                            session,
+                            MumbleMessage::PermissionDenied(PermissionDenied {
+                                session: Some(session),
+                                channel_id: Some(id),
+                                permission: Some(1),
+                                r#type: Some(PermissionDenyType::Permission as i32),
+                                ..Default::default()
+                            }),
+                        )
+                        .await;
+                    continue;
+                }
+                let (description, description_hash) = crate::state::advertised(&Some(text.clone()));
+                _state.set_description(id, text).await;
+                let msg = MumbleMessage::ChannelState(ChannelState {
+                    channel_id: Some(id),
+                    description,
+                    description_hash,
+                    ..Default::default()
+                });
+                _state.send_to(session, msg.clone()).await;
+                _state.broadcast_except(session, msg).await;
+            }
             Ok(MumbleMessage::UserState(incoming)) => {
                 tracing::debug!(
                     session,
@@ -321,7 +425,8 @@ async fn read_session(
                     || incoming.texture.is_some()
                     || incoming.recording.is_some()
                     || !incoming.listening_channel_add.is_empty()
-                    || !incoming.listening_channel_remove.is_empty();
+                    || !incoming.listening_channel_remove.is_empty()
+                    || !incoming.listening_volume_adjustment.is_empty();
                 let protected = incoming.name.is_some()
                     || incoming.user_id.is_some()
                     || incoming.hash.is_some()
@@ -357,7 +462,7 @@ async fn read_session(
                         session: Some(session),
                         ..Default::default()
                     };
-                    if let Err(err) = writer_tx.send(MumbleMessage::PermissionDenied(pd)).await {
+                    if let Err(err) = writer_tx.try_send(MumbleMessage::PermissionDenied(pd)) {
                         tracing::warn!(
                             session,
                             error = ?err,
@@ -368,31 +473,16 @@ async fn read_session(
                             err.to_string(),
                         )));
                     }
+                    if send_failure.is_some() {
+                        break;
+                    }
                     continue;
                 }
 
-                let mut invalid_listener = false;
-                for &room in &incoming.listening_channel_add {
-                    if _state.permissions(session, room).await.unwrap_or_default() & super::LISTEN
-                        == 0
-                    {
-                        _state
-                            .send_to(
-                                session,
-                                MumbleMessage::PermissionDenied(PermissionDenied {
-                                    session: Some(session),
-                                    channel_id: Some(room),
-                                    permission: Some(super::LISTEN),
-                                    r#type: Some(PermissionDenyType::Permission as i32),
-                                    ..Default::default()
-                                }),
-                            )
-                            .await;
-                        invalid_listener = true;
-                        break;
-                    }
-                }
-                if invalid_listener {
+                if let Err(denial) = _state.check_listeners(session, &incoming).await {
+                    _state
+                        .send_to(session, MumbleMessage::PermissionDenied(denial))
+                        .await;
                     continue;
                 }
                 // Handle channel move if requested
@@ -434,7 +524,7 @@ async fn read_session(
                                 ),
                             };
                             let pd = PermissionDenied {
-                                session: Some(session),
+                                session: Some(target_session),
                                 channel_id: Some(dest_channel),
                                 permission: (deny_type == PermissionDenyType::Permission)
                                     .then_some(super::ENTER),
@@ -443,7 +533,7 @@ async fn read_session(
                                 ..Default::default()
                             };
                             if let Err(err) =
-                                writer_tx.send(MumbleMessage::PermissionDenied(pd)).await
+                                writer_tx.try_send(MumbleMessage::PermissionDenied(pd))
                             {
                                 tracing::warn!(
                                     session,
@@ -463,22 +553,34 @@ async fn read_session(
                 if !channel_denied {
                     if let Some(updated) = _state.update_user_state(target_session, &incoming).await
                     {
-                        // Stock clients announce moderation fields by presence, even false.
-                        // A plain move is a delta, not another roster snapshot.
-                        let mut update = if incoming.channel_id.is_some() && !admin && !personal {
-                            crate::proto::mumble::UserState {
-                                session: Some(target_session),
-                                channel_id: Some(updated.channel_id),
-                                ..Default::default()
-                            }
-                        } else {
-                            updated.to_user_state()
-                        };
+                        // A present false value can announce a moderation action. Include
+                        // only submitted flags and changes implied by mute/deaf coupling.
+                        let mut update = updated.to_user_state();
+                        update.channel_id = incoming.channel_id;
+                        if incoming.mute.is_none() && subject.mute == updated.mute {
+                            update.mute = None;
+                        }
+                        if incoming.deaf.is_none() && subject.deaf == updated.deaf {
+                            update.deaf = None;
+                        }
+                        if incoming.self_mute.is_none() && subject.self_mute == updated.self_mute {
+                            update.self_mute = None;
+                        }
+                        if incoming.self_deaf.is_none() && subject.self_deaf == updated.self_deaf {
+                            update.self_deaf = None;
+                        }
+                        update.suppress = incoming.suppress;
+                        update.priority_speaker = incoming.priority_speaker;
+                        update.recording = incoming.recording;
                         update.actor = Some(session);
                         update.listening_channel_add = incoming.listening_channel_add;
                         update.listening_channel_remove = incoming.listening_channel_remove;
-                        let msg = MumbleMessage::UserState(update);
-                        _state.send_to(session, msg.clone()).await;
+                        // Listener membership is public; gain belongs only to its owner.
+                        let msg = MumbleMessage::UserState(update.clone());
+                        update.listening_volume_adjustment = incoming.listening_volume_adjustment;
+                        _state
+                            .send_to(session, MumbleMessage::UserState(update))
+                            .await;
                         _state.broadcast_except(session, msg).await;
                         if subject.recording != updated.recording {
                             let action = if updated.recording {
@@ -613,9 +715,10 @@ async fn handle_authenticated(
     };
     write_message(tls, &MumbleMessage::CryptSetup(crypt)).await?;
 
-    for info in state.channels_snapshot().await {
+    let mut snapshot = state.channels_snapshot().await;
+    for info in &snapshot {
         let chan = make_channel_state(
-            &info,
+            info,
             state.rights(info.id, Some(&admission.groups)).await,
             state.rights(info.id, None).await,
         );
@@ -644,9 +747,38 @@ async fn handle_authenticated(
 
     // Serialize the roster cut through writer registration. Initial TLS and
     // channel transfer are outside the cut; startup still has one deadline.
-    let roster = state.roster.clone().lock_owned().await;
-    for user in state.list_users().await {
-        write_message(tls, &MumbleMessage::UserState(user.to_user_state())).await?;
+    // Only descriptions can change during transfer. Repair a stale cut outside
+    // the roster lock, then recheck under the original handshake deadline.
+    let roster = loop {
+        let guard = state.roster.clone().lock_owned().await;
+        let current = state.channels_snapshot().await;
+        let changes: Vec<_> = snapshot
+            .iter()
+            .zip(&current)
+            .filter(|(old, new)| old.description != new.description)
+            .map(|(_, room)| room)
+            .collect();
+        if changes.is_empty() {
+            break guard;
+        }
+        drop(guard);
+        for room in changes {
+            let (description, description_hash) = crate::state::advertised(&room.description);
+            write_message(
+                tls,
+                &MumbleMessage::ChannelState(ChannelState {
+                    channel_id: Some(room.id),
+                    description,
+                    description_hash,
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        }
+        snapshot = current;
+    };
+    for user in state.roster_states().await {
+        write_message(tls, &MumbleMessage::UserState(user)).await?;
     }
     let self_state = admission.user.to_user_state();
     write_message(tls, &MumbleMessage::UserState(self_state)).await?;
@@ -668,6 +800,13 @@ async fn handle_authenticated(
     write_message(tls, &MumbleMessage::ServerSync(sync)).await?;
 
     write_message(tls, &MumbleMessage::ServerConfig(state.cfg.policy())).await?;
+    for action in state.actions.read().await.values() {
+        write_message(
+            tls,
+            &MumbleMessage::ContextActionModify(action.info.clone()),
+        )
+        .await?;
+    }
     let advice = crate::proto::mumble::SuggestConfig {
         version_v1: state.cfg.suggest_version_v1,
         version_v2: state.cfg.suggest_version_v2,
@@ -678,7 +817,14 @@ async fn handle_authenticated(
         write_message(tls, &MumbleMessage::SuggestConfig(advice)).await?;
     }
 
-    state.admit(admission, peer, cs).await;
+    state
+        .admit(
+            admission,
+            peer,
+            cs,
+            auth.client_type == Some(i32::from(crate::ClientType::Bot)),
+        )
+        .await;
     Ok((session, roster))
 }
 
@@ -696,11 +842,13 @@ async fn send_reject(
 }
 
 fn make_channel_state(info: &ChannelInfo, mask: u32, base: u32) -> ChannelState {
+    let (description, description_hash) = crate::state::advertised(&info.description);
     ChannelState {
         channel_id: Some(info.id),
         parent: info.parent,
         name: Some(info.name.clone()),
-        description: info.description.clone(),
+        description,
+        description_hash,
         position: info.position,
         max_users: info.max_users,
         is_enter_restricted: Some(base & super::ENTER == 0 || mask & super::ENTER == 0),
@@ -773,6 +921,10 @@ fn message_name(msg: &MumbleMessage) -> &'static str {
         MumbleMessage::CodecVersion(_) => "CodecVersion",
         MumbleMessage::PermissionQuery(_) => "PermissionQuery",
         MumbleMessage::VoiceTarget(_) => "VoiceTarget",
+        MumbleMessage::RequestBlob(_) => "RequestBlob",
+        MumbleMessage::ContextActionModify(_) => "ContextActionModify",
+        MumbleMessage::ContextAction(_) => "ContextAction",
+        MumbleMessage::PluginDataTransmission(_) => "PluginDataTransmission",
         MumbleMessage::SuggestConfig(_) => "SuggestConfig",
         MumbleMessage::ServerConfig(_) => "ServerConfig",
         MumbleMessage::Unknown(_) => "Unknown",
@@ -784,8 +936,9 @@ async fn send_voice_payload(
     udp_socket: Option<&Arc<tokio::net::UdpSocket>>,
     recipient: super::state::SessionId,
     payload: &[u8],
+    subscription: bool,
 ) -> Result<(), String> {
-    if !state.may_hear(recipient).await {
+    if !state.may_receive(recipient, subscription).await {
         return Ok(());
     }
     if payload.len() > crate::audio::MAX_AUDIO_PROTO + 1 {
@@ -834,17 +987,12 @@ async fn handle_udp_datagram(
 ) -> Result<(), String> {
     let first_byte = data.first().copied().unwrap_or(0);
     tracing::debug!(%addr, size = data.len(), first_byte, "server: udp datagram received");
-    if try_handle_unencrypted_ping(state, &socket, &data, addr).await? {
-        return Ok(());
+    // A first or rebound protected packet can also start with type 1.
+    if let Some((session, plain, metrics)) = decrypt_datagram(state, &data, addr).await {
+        return process_udp_plain(state, &socket, session, plain, addr, metrics).await;
     }
-    let (session, plain, metrics) = match decrypt_datagram(state, &data, addr).await {
-        Some(res) => res,
-        None => {
-            tracing::debug!(%addr, "server: udp datagram ignored (no crypt match)");
-            return Ok(());
-        }
-    };
-    process_udp_plain(state, &socket, session, plain, addr, metrics).await
+    try_handle_unencrypted_ping(state, &socket, &data, addr).await?;
+    Ok(())
 }
 
 async fn try_handle_unencrypted_ping(
@@ -853,115 +1001,38 @@ async fn try_handle_unencrypted_ping(
     data: &[u8],
     addr: SocketAddr,
 ) -> Result<bool, String> {
-    if data.is_empty() || state.session_by_udp_addr(&addr).await.is_some() {
+    if !state.cfg.discovery
+        || data.first() != Some(&UDP_MSG_TYPE_PING)
+        || state.session_by_udp_addr(&addr).await.is_some()
+    {
         return Ok(false);
     }
-
-    // Protobuf ping (unencrypted) is explicitly tagged with UDP_MSG_TYPE_PING.
-    // If protobuf decode fails, do NOT fall back to legacy probe handling because encrypted
-    // UDP packets can legitimately start with 0/1 depending on the IV byte.
-    if data[0] == UDP_MSG_TYPE_PING {
-        tracing::debug!(%addr, "server: plaintext proto ping detected");
-        return respond_proto_udp_probe(state, socket, &data[1..], addr).await;
+    let Ok(request) = udp_proto::Ping::decode(&data[1..]) else {
+        return Ok(false);
+    };
+    if !request.request_extended_information {
+        return Ok(false);
     }
-
-    // Legacy UDP probe is exactly 12 bytes and begins with 0.
-    // Do not treat longer packets beginning with 0 as probes; those can be encrypted voice.
-    if data[0] == 0 && data.len() == 12 {
-        tracing::debug!(%addr, "server: legacy UDP probe received");
-        respond_legacy_udp_probe(state, socket, data, addr).await?;
-        return Ok(true);
-    }
-
-    Ok(false)
-}
-
-async fn respond_legacy_udp_probe(
-    state: &ServerState,
-    socket: &Arc<tokio::net::UdpSocket>,
-    data: &[u8],
-    addr: SocketAddr,
-) -> Result<(), String> {
-    let mut reply = [0u8; 24];
-    let copy_len = data.len().min(reply.len());
-    reply[..copy_len].copy_from_slice(&data[..copy_len]);
-
-    let version_v1 =
-        (PROTOCOL_VERSION.0 << 16) | (PROTOCOL_VERSION.1 << 8) | PROTOCOL_VERSION.2.min(255);
-    reply[0..4].copy_from_slice(&version_v1.to_be_bytes());
-
-    let users = state.list_users().await;
-    let user_count = users.len() as u32;
-    reply[12..16].copy_from_slice(&user_count.to_be_bytes());
-
-    let max_users: u32 = 0;
-    reply[16..20].copy_from_slice(&max_users.to_be_bytes());
-
-    let max_bandwidth = state.cfg.max_bandwidth.unwrap_or(0);
-    reply[20..24].copy_from_slice(&max_bandwidth.to_be_bytes());
-
+    let reply = udp_proto::Ping {
+        timestamp: request.timestamp,
+        server_version_v2: protocol_version_v2(),
+        user_count: state.non_bot_count().await,
+        max_user_count: state.cfg.max_users.unwrap_or(0),
+        max_bandwidth_per_user: state.cfg.max_bandwidth.unwrap_or(0),
+        ..Default::default()
+    };
+    let mut out = vec![UDP_MSG_TYPE_PING];
+    reply.encode(&mut out).map_err(|e| e.to_string())?;
     socket
-        .send_to(&reply, addr)
+        .send_to(&out, addr)
         .await
-        .map_err(|err| err.to_string())?;
-    tracing::debug!(
-        %addr,
-        version = version_v1,
-        users = user_count,
-        max_users,
-        max_bandwidth,
-        "server: legacy UDP probe answered"
-    );
-    Ok(())
+        .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 fn protocol_version_v2() -> u64 {
     let (major, minor, patch) = PROTOCOL_VERSION;
     ((major as u64) << 48) | ((minor as u64) << 32) | ((patch as u64) << 16)
-}
-
-async fn respond_proto_udp_probe(
-    state: &ServerState,
-    socket: &Arc<tokio::net::UdpSocket>,
-    payload: &[u8],
-    addr: SocketAddr,
-) -> Result<bool, String> {
-    match udp_proto::Ping::decode(payload) {
-        Ok(request) => {
-            let (user_count, max_user_count, max_bandwidth_per_user) =
-                if request.request_extended_information {
-                    let users = state.list_users().await;
-                    (users.len() as u32, 0, state.cfg.max_bandwidth.unwrap_or(0))
-                } else {
-                    (0, 0, 0)
-                };
-
-            let reply = udp_proto::Ping {
-                timestamp: request.timestamp,
-                server_version_v2: protocol_version_v2(),
-                user_count,
-                max_user_count,
-                max_bandwidth_per_user,
-                ..Default::default()
-            };
-            let mut out = reply.encode_to_vec();
-            out.insert(0, UDP_MSG_TYPE_PING);
-            socket
-                .send_to(&out, addr)
-                .await
-                .map_err(|err| err.to_string())?;
-            tracing::debug!(
-                %addr,
-                extended = request.request_extended_information,
-                "server: protobuf UDP ping answered"
-            );
-            Ok(true)
-        }
-        Err(err) => {
-            tracing::debug!(%addr, error=?err, "server: plaintext ping decode failed");
-            Ok(false)
-        }
-    }
 }
 
 async fn decrypt_datagram(
@@ -1058,6 +1129,9 @@ mod udp_resync_tests {
         let cfg = ServerConfig::default();
         let state = ServerState::new(cfg).unwrap();
         let session = state.alloc_session().await;
+        state
+            .add_user(super::super::state::UserInfo::new(session, 0))
+            .await;
         let (tx, mut rx) = mpsc::channel(1);
         state.register_conn(session, tx).await;
 
@@ -1136,7 +1210,11 @@ mod udp_probe_tests {
         let server_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = client_sock.local_addr().unwrap();
+        state
+            .add_user(super::super::state::UserInfo::new(1, 0))
+            .await;
         state.set_udp_pair(1, addr).await;
+        assert_eq!(state.get_udp_pair(1).await, Some(addr));
 
         let handled = try_handle_unencrypted_ping(&state, &server_sock, &[0; 12], addr)
             .await
@@ -1144,33 +1222,6 @@ mod udp_probe_tests {
 
         assert!(!handled);
         assert_no_udp_reply(&client_sock).await;
-    }
-
-    #[tokio::test]
-    async fn legacy_probe_len_12_is_answered() {
-        let state = default_state();
-        let server_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-
-        let data = vec![0u8; 12];
-        let handled = try_handle_unencrypted_ping(
-            &state,
-            &server_sock,
-            &data,
-            client_sock.local_addr().unwrap(),
-        )
-        .await
-        .unwrap();
-        assert!(handled);
-
-        let mut buf = [0u8; 2048];
-        let (n, _from) = timeout(Duration::from_millis(200), client_sock.recv_from(&mut buf))
-            .await
-            .expect("expected legacy reply")
-            .unwrap();
-        assert_eq!(n, 24);
-        // Version v1 should be 0x000105ff (patch capped to 255).
-        assert_eq!(&buf[0..4], &[0x00, 0x01, 0x05, 0xff]);
     }
 
     #[tokio::test]
@@ -1182,7 +1233,7 @@ mod udp_probe_tests {
 
         let ping = udp_proto::Ping {
             timestamp: 12345,
-            request_extended_information: false,
+            request_extended_information: true,
             ..Default::default()
         };
         let mut payload = ping.encode_to_vec();
@@ -1298,16 +1349,11 @@ async fn handle_udp_ping(
     addr: SocketAddr,
 ) -> Result<(), String> {
     match udp_proto::Ping::decode(payload) {
-        Ok(mut ping) => {
-            tracing::debug!(session, ts=?ping.timestamp, "server: udp ping received");
-            if ping.request_extended_information {
-                let users = state.list_users().await;
-                ping.user_count = users.len() as u32;
-                ping.max_user_count = users.len() as u32;
-                if let Some(bw) = state.cfg.max_bandwidth {
-                    ping.max_bandwidth_per_user = bw;
-                }
-            }
+        Ok(request) => {
+            let ping = udp_proto::Ping {
+                timestamp: request.timestamp,
+                ..Default::default()
+            };
             let mut out = ping.encode_to_vec();
             out.insert(0, UDP_MSG_TYPE_PING);
             send_udp_plain(socket, state, session, addr, &out)
@@ -1370,10 +1416,14 @@ async fn handle_udp_audio(
             audio.header = Some(udp_proto::audio::Header::Context(0));
             let mut payload = vec![UDP_MSG_TYPE_AUDIO];
             audio.encode(&mut payload).map_err(|err| err.to_string())?;
-            send_voice_payload(state, udp_socket, session, &payload).await?;
+            send_voice_payload(state, udp_socket, session, &payload, false).await?;
         }
-        0 => route_channel_audio(state, udp_socket, session, &audio).await?,
-        target => route_voice_target(state, udp_socket, session, target, &audio).await?,
+        target => {
+            for (id, (context, gain)) in state.voice_routes(session, target).await {
+                audio.volume_adjustment = gain;
+                forward_audio(state, udp_socket, id, &audio, context).await;
+            }
+        }
     }
     state
         .record_voice_packet(session, frame_number, metrics)
@@ -1396,63 +1446,9 @@ async fn forward_audio(
     packet.header = Some(udp_proto::audio::Header::Context(context));
     let mut payload = packet.encode_to_vec();
     payload.insert(0, UDP_MSG_TYPE_AUDIO);
-    if let Err(err) = send_voice_payload(state, udp_socket, target, &payload).await {
+    if let Err(err) = send_voice_payload(state, udp_socket, target, &payload, context == 3).await {
         tracing::debug!(session, target, context, error=%err, "server: failed to forward audio");
     }
-}
-
-async fn route_channel_audio(
-    state: &ServerState,
-    udp_socket: Option<&Arc<tokio::net::UdpSocket>>,
-    session: super::state::SessionId,
-    audio: &udp_proto::Audio,
-) -> Result<(), String> {
-    let user = match state.user_info(session).await {
-        Some(info) => info,
-        None => {
-            tracing::debug!(session, "server: channel audio from unknown session");
-            return Err("unknown session".into());
-        }
-    };
-    let recipients = state.channel_members(user.channel_id).await;
-    for target in recipients {
-        if target == session {
-            continue;
-        }
-        forward_audio(state, udp_socket, target, audio, 0).await;
-    }
-    Ok(())
-}
-
-async fn route_voice_target(
-    state: &ServerState,
-    udp_socket: Option<&Arc<tokio::net::UdpSocket>>,
-    session: super::state::SessionId,
-    target_id: u32,
-    audio: &udp_proto::Audio,
-) -> Result<(), String> {
-    let recipients = state.resolve_voice_target(session, target_id).await;
-    if recipients.is_empty() {
-        tracing::debug!(
-            session,
-            target_id,
-            "server: voice target resolved to no recipients"
-        );
-        return Ok(());
-    }
-
-    let selectors = state
-        .get_voice_targets(session, target_id)
-        .await
-        .unwrap_or_default();
-    for target in recipients {
-        let direct = selectors
-            .iter()
-            .any(|entry| entry.session.contains(&target));
-        forward_audio(state, udp_socket, target, audio, if direct { 2 } else { 1 }).await;
-    }
-
-    Ok(())
 }
 
 async fn send_udp_plain(

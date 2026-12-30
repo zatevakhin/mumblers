@@ -800,6 +800,228 @@ async fn voice_whisper_to_channel() {
 mod link;
 use mumblers::state::VoiceRoute;
 
+async fn whisper_routes(udp: bool) {
+    let access_token = format!("{:x}", rand::random::<u128>());
+    let team_token = format!("{:x}", rand::random::<u128>());
+    use mumblers::proto::mumble::{voice_target::Target, VoiceTarget};
+    use mumblers::server::{PermissionRule, WHISPER};
+    let channels = [
+        ("Games", None),
+        ("Child", Some("Games")),
+        ("Deep", Some("Child")),
+        ("Link", None),
+        ("Blocked", None),
+        ("Elsewhere", None),
+    ]
+    .map(|(name, parent)| ChannelConfig {
+        name: name.into(),
+        parent: parent.map(String::from),
+        description: None,
+        position: None,
+        max_users: None,
+        noenter: None,
+        silent: None,
+    });
+    let (port, _server) = start_server_with_config(ServerConfig {
+        channels: channels.into(),
+        links: vec![["/Games".into(), "/Link".into()]],
+        groups: [
+            ("team".into(), vec![team_token.clone()]),
+            ("restricted".into(), vec![access_token.clone()]),
+        ]
+        .into(),
+        permissions: vec![
+            PermissionRule {
+                channel: "/Games/Child".into(),
+                group: Some("restricted".into()),
+                deny: 2,
+                ..Default::default()
+            },
+            PermissionRule {
+                channel: "/Games/Child".into(),
+                deny: WHISPER,
+                ..Default::default()
+            },
+            PermissionRule {
+                channel: "/Blocked".into(),
+                deny: WHISPER,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    })
+    .await;
+    let wait = Duration::from_secs(2);
+    let mut peers = vec![];
+    let mut ids = vec![];
+    for (name, room, team) in [
+        ("sender", 0, false),
+        ("direct", 1, true),
+        ("deep", 3, true),
+        ("linked", 4, true),
+        ("outsider", 1, false),
+        ("listener", 6, true),
+        ("blocked", 5, true),
+        ("neighbor", 0, false),
+    ] {
+        let mut peer = MumbleConnection::new(
+            ConnectionConfig::builder("127.0.0.1")
+                .port(port)
+                .username(name)
+                .tokens(if team {
+                    vec![team_token.clone()]
+                } else {
+                    vec![]
+                })
+                .enable_udp(udp)
+                .accept_invalid_certs(true)
+                .build(),
+        );
+        peer.connect().await.unwrap();
+        if udp {
+            peer.wait_for_udp_ready(Some(wait)).await.unwrap();
+        }
+        if room != 0 {
+            assert!(matches!(
+                peer.submit_join(room).await.unwrap().wait(wait).await,
+                mumblers::JoinOutcome::Observed
+            ));
+        }
+        ids.push(peer.state().await.session_id.unwrap());
+        peers.push(peer);
+    }
+    for i in [1, 2, 5] {
+        update(
+            &peers[i],
+            mumblers::proto::mumble::UserState {
+                listening_channel_add: vec![1],
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    let direct = |i: usize| Target {
+        session: vec![ids[i]],
+        ..Default::default()
+    };
+    let group = Target {
+        channel_id: Some(1),
+        group: Some("team".into()),
+        children: Some(true),
+        links: Some(true),
+        ..Default::default()
+    };
+    let mut streams: Vec<_> = peers
+        .iter()
+        .map(MumbleConnection::subscribe_events)
+        .collect();
+    let mut send = async |sender: &MumbleConnection,
+                          n: u64,
+                          target: u32,
+                          expected: &[(usize, u32)]| {
+        // Barrier after the registration, before UDP can overtake it.
+        update(sender, Default::default()).await;
+        let state = sender.state().await;
+        assert_eq!(
+            state.voice_route(),
+            Some(if udp {
+                VoiceRoute::Udp
+            } else {
+                VoiceRoute::Tcp
+            })
+        );
+        let mut packet = frame(n);
+        packet.header = AudioHeader::Target(target);
+        sender.send_audio(packet).await.unwrap();
+        for &(i, context) in expected {
+            let event = wait_for_event(&mut streams[i], wait, |e| {
+                matches!(e, MumbleEvent::UdpAudio(_))
+            })
+            .await;
+            assert!(
+                matches!(&event,Some(MumbleEvent::UdpAudio(p)) if p.sender_session==state.session_id && p.frame_number==n && matches!(p.header,AudioHeader::Context(c) if c==context)),
+                "frame {n}, recipient {i}, expected context {context}: {event:?}"
+            );
+        }
+        sleep(Duration::from_millis(150)).await;
+        for (i, events) in streams.iter_mut().enumerate() {
+            while let Ok(event) = events.try_recv() {
+                assert!(
+                    !matches!(event, MumbleEvent::UdpAudio(_)),
+                    "frame {n}, duplicate or unintended delivery to {i}: {event:?}"
+                );
+            }
+        }
+    };
+    let sender = &peers[0];
+    sender
+        .send_message(MumbleMessage::VoiceTarget(VoiceTarget {
+            id: Some(30),
+            targets: vec![group.clone(), direct(1), direct(1), direct(6), group],
+        }))
+        .await
+        .unwrap();
+    send(sender, 1, 30, &[(1, 2), (2, 1), (3, 1), (5, 3)]).await;
+    // A traversal denial stops descent; Deep still has an independent
+    // subscription to Games, but must not receive the channel whisper.
+    sender.replace_tokens(vec![access_token]).await.unwrap();
+    send(sender, 12, 30, &[(1, 2), (2, 3), (3, 1), (5, 3)]).await;
+    sender.replace_tokens(vec![]).await.unwrap();
+    peers[3].replace_tokens(vec![]).await.unwrap();
+    update(&peers[3], Default::default()).await;
+    send(sender, 10, 30, &[(1, 2), (2, 1), (5, 3)]).await;
+    send(&peers[1], 11, 0, &[(2, 3), (3, 0), (4, 0), (5, 3)]).await;
+    send(sender, 2, 29, &[]).await;
+    for id in [0, 31, 32] {
+        assert!(sender.set_voice_target(id, vec![direct(1)]).await.is_err());
+        sender
+            .send_message(MumbleMessage::VoiceTarget(VoiceTarget {
+                id: Some(id),
+                targets: vec![direct(1)],
+            }))
+            .await
+            .unwrap();
+    }
+    send(sender, 3, 0, &[(7, 0)]).await;
+    send(sender, 4, 31, &[(0, 0)]).await;
+    sender.set_voice_target(30, vec![direct(4)]).await.unwrap();
+    send(sender, 5, 30, &[(4, 2)]).await;
+    sender.set_voice_target(30, vec![]).await.unwrap();
+    send(sender, 6, 30, &[]).await;
+    sender
+        .send_message(MumbleMessage::VoiceTarget(VoiceTarget {
+            id: Some(1),
+            targets: vec![direct(1)],
+        }))
+        .await
+        .unwrap();
+    send(sender, 7, 1, &[(1, 2)]).await;
+    let mut departures = peers[1].subscribe_events();
+    peers[0].close().await.unwrap();
+    wait_for_event(
+        &mut departures,
+        wait,
+        |e| matches!(e,MumbleEvent::UserRemove(r) if r.session==ids[0]),
+    )
+    .await
+    .unwrap();
+    peers[0].reconnect().await.unwrap();
+    if udp {
+        peers[0].wait_for_udp_ready(Some(wait)).await.unwrap();
+    }
+    send(&peers[0], 8, 1, &[]).await;
+    send(&peers[0], 9, 0, &[(7, 0)]).await;
+}
+
+#[tokio::test]
+async fn whisper_routes_udp() {
+    whisper_routes(true).await;
+}
+#[tokio::test]
+async fn whisper_routes_tcp() {
+    whisper_routes(false).await;
+}
+
 fn frame(number: u64) -> VoicePacket {
     VoicePacket {
         header: AudioHeader::Target(0),
