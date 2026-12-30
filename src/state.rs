@@ -115,7 +115,7 @@ impl ClientUserInfo {
             self.recording = v;
         }
         if us.user_id.is_some() {
-            self.user_id = us.user_id;
+            self.user_id = us.user_id.filter(|id| *id != u32::MAX);
         }
         merge_blob(
             &mut self.comment,

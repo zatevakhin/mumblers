@@ -157,7 +157,7 @@ the timestamp. Discovery is not a substitute for TLS verification.
 
 ### TLS
 
-Standalone `mumblersd` uses TLS but does not enforce client-certificate authentication.
+By default `mumblersd` uses TLS without client authentication. With `client_ca` it requests and verifies optional client certificates; certificate accounts require their enrolled leaf.
 Embedded servers can supply a custom client-certificate verifier through rustls.
 
 Clients verify the server chain and hostname by default using OS trust roots on native
@@ -176,6 +176,124 @@ disables certificate and hostname checks.
 whole attempt through `ServerSync`, including resolution, TCP, TLS and authentication.
 Partial progress does not restart the clock. Expiry returns `MumbleError::Timeout`;
 certificate validation errors return `MumbleError::Tls`. Reconnection is caller-controlled.
+
+### Private managed operation (prototype)
+
+Configured-only servers require no database. Embedded users can build with
+`--no-default-features` to omit redb. The `managed` feature enables storage
+and is included by `server-bin`. A managed directory requested without that
+feature fails startup rather than running without its policy.
+
+For managed operation start in a new
+0700 service directory, `umask 077`, run `mumblersd config --init` once, and
+edit the private `mumblers.toml` **before** starting the daemon. Keep loopback
+bindings. Add `managed_directory = "accounts"` and optionally `client_ca =
+"clients.pem"` (trusted client CA bundle) before the channel tables. Set a
+separate strong `password` in this file for guests. Keep all credentials,
+tokens, CA material and TLS keys out of Git and Nix expressions.
+
+While stopped, run `mumblersd bootstrap --name Owner < "$OWNER_PASSWORD_FILE"`
+from the same directory. Supply a freshly generated, unique high-entropy
+single-line password from a private file (at least 12 bytes), never an argument.
+Bootstrap creates a new directory, not an existing one. The protected owner
+(ID 0) signs in using that password instead of the guest password. The daemon
+stores a salted PBKDF2-HMAC-SHA256 verifier (ring, 600000 rounds). Start with
+`mumblersd serve`. Use a verified TLS connection. To enroll a guest presenting
+a verified certificate, the owner sends `UserState` with only the target
+`session` and `user_id = 0`. The server chooses the ID. Reconnect with the
+registered name and same certificate; a name alone never grants authority.
+Profiles and eligible last permanent rooms persist. The private directory
+contains `managed.redb` (application schema 1, redb 3.1.0). Only one server
+or offline writer may open it. Old `directory.pb` directories are incompatible:
+keep them with their original executable. Bootstrap at a new path only; there
+is no automatic migration or fallback to an empty directory.
+
+For directory management send `MumbleMessage::QueryUsers` with IDs or names;
+`MumbleEvent::QueryUsers` returns aligned canonical pairs. Send an empty
+`UserList` for registration IDs, names, last login and last channel. An owner
+can submit a batch of IDs with new names to rename, or without names to
+unregister. ID 0 is protected. Active users receive `UserState`; the unregister
+sentinel clears their registered ID without disconnecting the guest.
+
+Live owner edits use `ChannelState` (omit ID to create under `parent`, supply
+ID for a delta), `links_add` / `links_remove`, and `ChannelRemove` for leaves.
+Temporary creation moves the creator; temporary rooms cannot have children or
+links and expire when empty. The live tree admits 1000 rooms including root
+and 32 levels below it. `ServerConfig` accepts partial text/image length,
+HTML and maximum user updates. The first managed startup seeds these values,
+permanent rooms, links, default room and numeric permission rules from valid
+TOML. Later starts use the database for those fields, even after TOML changes.
+Keep the seed configuration internally valid. Bindings, TLS files, passwords,
+token-to-group mappings, admission and media safety limits still come from
+startup configuration. `noenter` and `silent` follow the original seed paths;
+keep those paths present to retain those constraints after a live rename.
+Sessions, temporary rooms, active memberships, listeners, voice targets and
+packet statistics are not restored.
+
+Query `MumbleMessage::Acl` with a channel ID and `query: Some(true)`.
+The owner or a holder of Write (1) there can replace local groups and rules.
+Use registered IDs, group names, `all` or `auth`; omit inherited entries and
+read-only inherited members when writing. Rules apply independently here and
+to descendants. Changes flush permissions and refresh entry and listening
+rights. Permanent rooms retain their ACL inheritance, groups and registered
+membership. Data changes commit before successful control notifications.
+Managed writes are serialized; a dedicated native worker owns redb. Media
+reads use in-memory state, not the database.
+
+Managed moderation uses `UserRemove` with a target session and optional reason.
+A kick (root permission 0x10000) permits re-entry. Baseline `ban: Some(true)`
+requires Ban (0x20000) and blocks the peer address **and** any presented leaf
+fingerprint; consider shared addresses before banning. `BanList` with `query`
+true returns active bans. Otherwise it replaces the list atomically. Use
+16-byte IPv6 addresses (IPv4 mapped), prefix lengths 0–128, UTC start times
+like `2026-01-01T00:00:00Z`, and durations in seconds (0 = permanent).
+Bans survive restart. Configured-only operation has no managed ban list.
+
+Request `UserStats` by session. `stats_only: Some(true)` omits identity,
+certificates, address and static details. A moderator may inspect those
+limited counters in scope. Full responses are restricted to self or owner.
+`from_client` is measured locally by the server; `from_server` and ping
+moments come from the peer's Ping, not an independent measurement. No rolling
+window is implied by an absent `rolling_stats`.
+
+Stock 1.5.939 is the default. Only enable `docs_extensions = true` for a
+known newer-docs deployment. This permits `paused_admission = true` (raw
+Reject 9) and `messages::BanSelectors::request` for certificate and/or IP
+selection. It does not negotiate support with other software. Never send a
+selective request to an unknown server. The baseline Rust server refuses
+selectors instead of applying a combined ban. A certificate-only list entry
+has an empty address. Rolling statistics, if sent by a newer peer, retain
+their independent window and counts; this daemon sends baseline counters.
+
+On NixOS set `services.mumblersd.privateConfigFile` to an absolute **string**
+path outside the store, not a Nix path literal. Leave `openFirewall` false.
+The unit imports the private file as a systemd credential on each start; this
+mode skips automatic key generation. Provision the same certs, key, CA and
+bootstrapped directory relative to the service StateDirectory (`mumblersd`),
+accessible only to the service. Never put secrets in `settings`.
+
+#### Offline backup and restore (schema 1)
+
+1. Stop the service and wait for clean exit. Do not copy a running database.
+2. Save `managed.redb`, the private source TOML, TLS key, certificate and trust
+   bundle as one encrypted backup. Record schema 1, the executable revision
+   and checksums inside the backup. Protect it like the original credentials.
+3. For owner rotation use the same bootstrap command with `--rotate` and new
+   private input while stopped. Change guest secrets in the source TOML.
+4. For restore or rollback, verify checksums, stage a separate private
+   directory with the matching executable and complete snapshot, and restore
+   ownership (0700 directory, 0600 files). Never bootstrap over existing data.
+   Check the TLS identity, owner login, room permissions and an enrolled
+   profile on loopback before reopening access. An older backup also rolls
+   back credential rotations, bans and ACLs; reconcile them first.
+
+#### Storage portability
+
+The `mumblers-storage` crate contains the redb schema and transaction code.
+Use `nix develop .#wasm -c cargo build --locked -p mumblers-storage --target wasm32-unknown-unknown`
+for the storage-only build. `cargo test --locked -p mumblers-storage` exercises
+native memory backends, including aborted and failed transactions. This is
+not a browser filesystem, browser runtime test or a WASM server.
 
 ### Voice: raw packets and PCM
 
@@ -253,7 +371,10 @@ in both rooms. Self changes cannot remove administrative restrictions.
 Configure `groups` as a map from group names to arrays of secret access tokens.
 `[[permissions]]` entries specify an exact `channel` path, optional `group`, and
 numeric `allow` and `deny` masks. Matching rules run in order, starting from
-`0xd0e` (Traverse, Enter, Speak, Whisper, Text and Listen). Deny Enter (`4`) to
+`0xb0e` (Traverse, Enter, Speak, Whisper, Text and Listen). Text is `0x200`
+(512), not MakeTempChannel `0x400` (1024). Replace the old text bit in
+explicit allow and deny masks before upgrading. Configured rules containing
+`0x400` are rejected, not remapped. Deny Enter (`4`) to
 everyone first, then allow it for a group to restrict a room. `noenter` and
 `silent` take precedence. Usernames, bot type and client-supplied permission
 masks do not confer rights. Unsupported permission bits fail configuration.

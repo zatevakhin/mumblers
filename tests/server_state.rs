@@ -105,7 +105,7 @@ allow=4
         c.connect().await.unwrap();
         let state = c.state().await;
         assert_eq!(state.user_channel(state.session_id.unwrap()), Some(room));
-        assert_eq!(state.permissions, Some(0xd0e));
+        assert_eq!(state.permissions, Some(0xb0e));
     }
 }
 #[tokio::test]
@@ -169,7 +169,7 @@ async fn roster_at_sync_and_concurrent_join() {
             MumbleEvent::ServerSync(sync) => {
                 assert_eq!(sync.welcome_text.as_deref(), Some("hello"));
                 assert_eq!(sync.max_bandwidth, Some(64000));
-                assert_eq!(sync.permissions, Some(0xd0e));
+                assert_eq!(sync.permissions, Some(0xb0e));
                 break;
             }
             _ => {}

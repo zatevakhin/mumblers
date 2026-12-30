@@ -1,3 +1,7 @@
+[workspace]
+members = ["storage"]
+resolver = "2"
+
 [package]
 name = "mumblers"
 version = "0.2.7"
@@ -10,11 +14,14 @@ repository = "https://github.com/zatevakhin/mumblers"
 default = ["server-bin"]
 audio = ["opus"]
 config = ["serde", "toml"]
-server-bin = ["rcgen", "config"]
+server-bin = ["rcgen", "config", "managed"]
+managed = ["dep:mumblers-storage"]
 
 [dependencies]
+mumblers-storage = { path = "storage", optional = true }
 base64 = "0.22"
 ring = "0.17"
+time = "0.3"
 bytes = "1"
 prost = "0.14"
 prost-types = "0.14"

@@ -98,7 +98,7 @@ async fn mixed_targets() {
         .into(),
         permissions: vec![PermissionRule {
             channel: "Restricted".into(),
-            deny: 1024,
+            deny: 512,
             ..Default::default()
         }],
         ..Default::default()
@@ -176,7 +176,7 @@ async fn mixed_targets() {
         assert_eq!(m.channel_id, [1]);
         assert_eq!(m.tree_id, [1]);
     }
-    common::wait_for_event(&mut ar,wait,|e|matches!(e,Event::PermissionDenied(p) if p.channel_id==Some(3)&&p.permission==Some(1024))).await.unwrap();
+    common::wait_for_event(&mut ar,wait,|e|matches!(e,Event::PermissionDenied(p) if p.channel_id==Some(3)&&p.permission==Some(512))).await.unwrap();
     for r in [&mut ar, &mut br, &mut cr, &mut lr, &mut dr] {
         assert!(
             common::wait_for_event(r, short, |e| matches!(e, Event::TextMessage(_)))

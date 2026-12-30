@@ -21,12 +21,12 @@ pub const MODERATE: u32 = 16;
 pub const MOVE: u32 = 32;
 pub const ENTER: u32 = 0x04;
 pub const SPEAK: u32 = 0x08;
-pub const TEXT: u32 = 0x400;
+pub const TEXT: u32 = 0x200;
 pub const LISTEN: u32 = 0x800;
 pub const WHISPER: u32 = 0x100;
 pub const DEFAULT_RIGHTS: u32 = 2 | ENTER | SPEAK | TEXT | LISTEN | WHISPER;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "config",
     derive(serde::Deserialize, serde::Serialize),
@@ -46,6 +46,12 @@ pub struct PermissionRule {
     serde(default, deny_unknown_fields)
 )]
 pub struct ServerConfig {
+    /// Existing private account directory. Omit for configured-only operation.
+    pub managed_directory: Option<std::path::PathBuf>,
+    /// Client trust bundle used by mumblersd to request verified certificates.
+    pub client_ca: Option<std::path::PathBuf>,
+    pub docs_extensions: bool,
+    pub paused_admission: bool,
     /// Group to accepted access tokens. Never selected by display name.
     pub groups: std::collections::BTreeMap<String, Vec<String>>,
     pub permissions: Vec<PermissionRule>,
@@ -101,6 +107,10 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            managed_directory: None,
+            client_ca: None,
+            docs_extensions: false,
+            paused_admission: false,
             groups: Default::default(),
             permissions: Vec::new(),
             links: Vec::new(),
@@ -190,6 +200,9 @@ impl ServerConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.paused_admission && !self.docs_extensions {
+            return Err("paused_admission requires docs_extensions".into());
+        }
         self.bind_host
             .parse::<std::net::IpAddr>()
             .map_err(|_| "bind_host must be an IP address")?;

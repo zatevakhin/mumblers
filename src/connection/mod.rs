@@ -172,6 +172,11 @@ pub enum MumbleEvent {
     ServerConfig(crate::proto::mumble::ServerConfig),
     ContextActionModify(crate::proto::mumble::ContextActionModify),
     PluginDataTransmission(crate::proto::mumble::PluginDataTransmission),
+    QueryUsers(crate::proto::mumble::QueryUsers),
+    Acl(crate::proto::mumble::Acl),
+    BanList(crate::proto::mumble::BanList),
+    UserStats(crate::proto::mumble::UserStats),
+    UserList(crate::proto::mumble::UserList),
     SuggestConfig(crate::proto::mumble::SuggestConfig),
     /// Connection was lost or timed out.
     Disconnected {
@@ -431,6 +436,11 @@ impl MumbleConnection {
                 | MumbleMessage::UdpTunnel(_)
                 | MumbleMessage::PluginDataTransmission(_)
                 | MumbleMessage::ContextAction(_)
+                | MumbleMessage::QueryUsers(_)
+                | MumbleMessage::Acl(_)
+                | MumbleMessage::BanList(_)
+                | MumbleMessage::UserStats(_)
+                | MumbleMessage::UserList(_)
                 | MumbleMessage::RequestBlob(_)
                 | MumbleMessage::VoiceTarget(_)
                 | MumbleMessage::Unknown(_) => {
@@ -1627,6 +1637,26 @@ async fn handle_inbound_message(
             {
                 let _ = event_tx.send(MumbleEvent::PluginDataTransmission(data));
             }
+            None
+        }
+        Ok(MumbleMessage::QueryUsers(reply)) => {
+            let _ = event_tx.send(MumbleEvent::QueryUsers(reply));
+            None
+        }
+        Ok(MumbleMessage::Acl(reply)) => {
+            let _ = event_tx.send(MumbleEvent::Acl(reply));
+            None
+        }
+        Ok(MumbleMessage::BanList(reply)) => {
+            let _ = event_tx.send(MumbleEvent::BanList(reply));
+            None
+        }
+        Ok(MumbleMessage::UserStats(reply)) => {
+            let _ = event_tx.send(MumbleEvent::UserStats(reply));
+            None
+        }
+        Ok(MumbleMessage::UserList(reply)) => {
+            let _ = event_tx.send(MumbleEvent::UserList(reply));
             None
         }
         Ok(MumbleMessage::SuggestConfig(advice)) => {

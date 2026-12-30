@@ -328,8 +328,8 @@ allow=4
     .await
     .unwrap();
     a.query_permissions(1).await.unwrap();
-    wait_for_event(&mut rx,wait,|e|matches!(e,MumbleEvent::PermissionQuery(q) if q.channel_id==Some(1)&& q.permissions==Some(0xd0a))).await.unwrap();
-    assert_eq!(a.state().await.permissions, Some(0xd0e));
+    wait_for_event(&mut rx,wait,|e|matches!(e,MumbleEvent::PermissionQuery(q) if q.channel_id==Some(1)&& q.permissions==Some(0xb0a))).await.unwrap();
+    assert_eq!(a.state().await.permissions, Some(0xb0e));
     for tokens in [vec![access_token], vec![]] {
         let allowed = !tokens.is_empty();
         a.replace_tokens(tokens).await.unwrap();
@@ -341,10 +341,10 @@ allow=4
         .await
         .unwrap();
         wait_for_event(&mut rx,wait,|e|matches!(e,MumbleEvent::ChannelState(c) if c.channel_id==Some(1)&&c.can_enter==Some(allowed))).await.unwrap();
-        let expected = if allowed { 0xd0e } else { 0xd0a };
+        let expected = if allowed { 0xb0e } else { 0xb0a };
         wait_for_event(&mut rx,wait,|e|matches!(e,MumbleEvent::PermissionQuery(q) if q.channel_id==Some(1)&&q.permissions==Some(expected))).await.unwrap();
         assert_eq!(a.state().await.channel_permissions[&1], expected);
-        assert_eq!(a.state().await.permissions, Some(0xd0e));
+        assert_eq!(a.state().await.permissions, Some(0xb0e));
     }
 }
 #[tokio::test]

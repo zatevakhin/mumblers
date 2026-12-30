@@ -48,10 +48,10 @@ IDs refer to requirements in the six capability deltas; their C/S links identify
 
 ## 4. Later registered operation and live administration
 
-- [ ] 4.1 M1, N5, O3: support authorized registration and authentication. In `tests/management.rs` verify certificate and password identities, refusal types, protected IDs, stable registration, profile content and permitted last channel across restart without preserving the session.
-- [ ] 4.2 M1: implement QueryUsers and UserList. In `tests/management.rs` verify aligned known pairs, empty query, metadata, rename, unregister sentinel, active notifications and unauthorized no-change outcomes.
-- [ ] 4.3 M2, R3, R8: implement authorized live room and policy edits. In `tests/management.rs` assert create versus edit field presence, hierarchy, links, temporary cleanup, removal, invalid edits and live advertised limits matching enforcement.
-- [ ] 4.4 M3, R5, R6: implement ACL query and update. In `tests/management.rs` assert inherited groups and masks, protected inherited fields, scoped denials, invalidation and changed downstream routing and moderator rights.
-- [ ] 4.5 M4, N7: support kick, ban and BanList. In `tests/management.rs` verify actor and victim notifications, kick versus persistent ban, authorized query/replace, invalid prefixes, expiry and restart enforcement. Document configured versus managed behavior in `README.md`.
-- [ ] 4.6 M5: expose authorized UserStats. In `tests/management.rs` compare actual traffic to directional counts and verify stats-only privacy versus permitted full details.
-- [ ] 4.7 M4, M5, N5: isolate newer docs fields in `src/messages.rs` tests and `tests/management.rs`. Assert raw future rejection, paused admission type 9, separate ban selectors without widening, optional rolling windows and unchanged v1.5.939 semantics with fields absent.
+- [x] 4.1 M1, N5, O3: support authorized registration and authentication. In `tests/management.rs` verify certificate and password identities, refusal types, protected IDs, stable registration, profile content and permitted last channel across restart without preserving the session.
+- [x] 4.2 M1: implement QueryUsers and UserList. In `tests/management.rs` verify aligned known pairs, empty query, metadata, rename, unregister sentinel, active notifications and unauthorized no-change outcomes.
+- [x] 4.3 M2, R3, R8: implement authorized live room and policy edits. In `tests/management.rs` assert create versus edit field presence, hierarchy, links, temporary cleanup, removal, invalid edits and live advertised limits matching enforcement.
+- [x] 4.4 M3, R5, R6: implement ACL query and update. In `tests/management.rs` assert inherited groups and masks, protected inherited fields, scoped denials, invalidation and changed downstream routing and moderator rights.
+- [x] 4.5 M4, N7: support kick, ban and BanList. In `tests/management.rs` verify actor and victim notifications, kick versus persistent ban, authorized query/replace, invalid prefixes, expiry and restart enforcement. Document configured versus managed behavior in `README.md`.
+- [x] 4.6 M5: expose authorized UserStats. In `tests/management.rs` compare actual traffic to directional counts and verify stats-only privacy versus permitted full details.
+- [x] 4.7 M4, M5, N5: isolate newer docs fields in `src/messages.rs` tests and `tests/management.rs`. Assert raw future rejection, paused admission type 9, separate ban selectors without widening, optional rolling windows and unchanged v1.5.939 semantics with fields absent.

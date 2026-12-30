@@ -541,6 +541,7 @@ dependencies = [
  "cipher",
  "clap",
  "hound",
+ "mumblers-storage",
  "opus",
  "prost",
  "prost-build",
@@ -554,12 +555,21 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "toml",
  "tracing",
  "tracing-subscriber",
  "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "mumblers-storage"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "redb",
 ]
 
 [[package]]
@@ -852,6 +862,15 @@ dependencies = [
  "ring",
  "time",
  "yasna",
+]
+
+[[package]]
+name = "redb"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae323eb086579a3769daa2c753bb96deb95993c534711e0dbe881b5192906a06"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
