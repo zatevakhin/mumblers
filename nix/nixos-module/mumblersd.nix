@@ -27,6 +27,13 @@
       private_key = effectivePrivateKey;
     };
 
+  backup = cfg.backup;
+  backupScripts = pkgs.runCommand "mumblers-backup-tools" {} ''
+    mkdir -p $out
+    cp ${../../tools/managed_backup.py} $out/managed_backup.py
+    cp ${../../tools/scheduled_backup.py} $out/scheduled_backup.py
+  '';
+  backupCommand = "${pkgs.python3}/bin/python3 -B ${backupScripts}/scheduled_backup.py";
   generatedToml = tomlFormat.generate "mumblers.toml" effectiveSettings;
 in {
   options.services.mumblersd = {
@@ -54,6 +61,23 @@ in {
       '';
     };
 
+    automaticRenewal = lib.mkEnableOption "reload TLS when the StateDirectory renewal marker changes";
+    backup = {
+      enable = lib.mkEnableOption "scheduled encrypted backups (stops the service briefly)";
+      calendar = lib.mkOption {
+        type = lib.types.str;
+        default = "daily";
+      };
+      keep = lib.mkOption {
+        type = lib.types.ints.between 1 365;
+        default = 7;
+      };
+      recipientsFile = lib.mkOption {
+        type = lib.types.str;
+        default = "";
+        description = "External age recipients; no decryption key is loaded.";
+      };
+    };
     privateConfigFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -90,6 +114,10 @@ in {
   config = lib.mkIf cfg.enable {
     assertions = [
       {
+        assertion = !backup.enable || (cfg.privateConfigFile != null && lib.hasPrefix "/" backup.recipientsFile && !(lib.hasPrefix "/nix/store/" backup.recipientsFile));
+        message = "Scheduled backups require privateConfigFile and an external age recipientsFile.";
+      }
+      {
         assertion = cfg.privateConfigFile == null || (lib.hasPrefix "/" cfg.privateConfigFile && !(lib.hasPrefix "/nix/store/" cfg.privateConfigFile) && !cfg.openFirewall);
         message = "privateConfigFile requires an absolute runtime path and openFirewall = false";
       }
@@ -108,6 +136,38 @@ in {
       allowedUDPPorts = [(cfg.settings.udp_bind_port or (cfg.settings.bind_port or 64738))];
     };
 
+    systemd.timers.mumblersd-backup = lib.mkIf backup.enable {
+      wantedBy = ["timers.target"];
+      timerConfig = {
+        OnCalendar = backup.calendar;
+        Persistent = true;
+      };
+    };
+    systemd.services.mumblersd-backup = lib.mkIf backup.enable {
+      description = "Offline encrypted mumblersd backup (temporary downtime)";
+      path = [pkgs.age pkgs.systemd];
+      serviceConfig = {
+        Type = "oneshot";
+        RuntimeDirectory = "mumblersd-backup";
+        RuntimeDirectoryMode = "0700";
+        RuntimeDirectoryPreserve = "yes"; # Keep pending recovery across failed jobs.
+        StateDirectory = "mumblersd-backups";
+        StateDirectoryMode = "0700";
+        LoadCredential = "recipients:${backup.recipientsFile}";
+        ExecStart = "${backupCommand} --keep ${toString backup.keep}";
+        ExecStopPost = "${backupCommand} --resume";
+        TimeoutStartSec = "15min";
+        TimeoutStopSec = "2min";
+        UMask = "0077";
+        NoNewPrivileges = true;
+        PrivateDevices = true;
+        PrivateTmp = true;
+        ProtectHome = true;
+        ProtectSystem = "strict";
+        RestrictAddressFamilies = ["AF_UNIX"];
+        CapabilityBoundingSet = ["CAP_DAC_READ_SEARCH"];
+      };
+    };
     systemd.services.mumblersd = {
       description = "Mumblers Mumble server daemon";
       after = ["network-online.target"];
@@ -138,15 +198,26 @@ in {
       serviceConfig = {
         LoadCredential = lib.optional (cfg.privateConfigFile != null) "config:${cfg.privateConfigFile}";
         StateDirectoryMode = "0700";
-        Type = "simple";
+        Type = "notify";
+        NotifyAccess = "main";
         DynamicUser = true;
         StateDirectory = "mumblersd";
         WorkingDirectory = "%S/mumblersd";
 
-        ExecStart = "${cfg.package}/bin/mumblersd serve --config %S/mumblersd/mumblers.toml";
+        ExecStart = "${cfg.package}/bin/mumblersd serve --config %S/mumblersd/mumblers.toml${lib.optionalString cfg.automaticRenewal " --renewal-marker %S/mumblersd/renewed"}";
         Restart = "on-failure";
         RestartSec = 1;
 
+        CPUQuota = lib.mkDefault "200%";
+        MemoryMax = lib.mkDefault "1G";
+        TasksMax = lib.mkDefault 128;
+        LimitNOFILE = lib.mkDefault 2048;
+        CapabilityBoundingSet = "";
+        PrivateDevices = true;
+        ProtectClock = true;
+        ProtectKernelLogs = true;
+        RestrictSUIDSGID = true;
+        ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
         NoNewPrivileges = true;
         PrivateTmp = true;
         ProtectSystem = "strict";

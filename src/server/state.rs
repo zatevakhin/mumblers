@@ -263,11 +263,46 @@ pub(super) struct Action {
 
 #[derive(Debug, Clone)]
 pub struct ServerState {
+    pub(super) admission: Arc<std::sync::Mutex<super::limits::AdmissionLimits>>,
+    pub(super) discovery: Arc<std::sync::Mutex<super::limits::Discovery>>,
     pub(super) actions: Arc<RwLock<HashMap<String, Action>>>,
     inner: Arc<RwLock<InnerState>>,
     pub(super) roster: Arc<tokio::sync::Mutex<()>>,
     pub cfg: ServerConfig,
     pub udp: Arc<tokio::sync::Mutex<Option<Arc<tokio::net::UdpSocket>>>>,
+}
+
+impl InnerState {
+    fn detach(&mut self, session: u32) {
+        if let Some(info) = self.users.remove(&session) {
+            if let Some(name) = info.name {
+                self.user_names.remove(&name.to_ascii_lowercase());
+            }
+            if let Some(members) = self.channel_members.get_mut(&info.channel_id) {
+                members.remove(&session);
+            }
+        }
+        self.listeners.remove(&session);
+        self.conns.remove(&session);
+        self.stalled.remove(&session);
+        self.crypt.remove(&session);
+        self.groups.remove(&session);
+        self.plugin_contexts.remove(&session);
+        self.bots.remove(&session);
+        self.certificates.remove(&session);
+        self.peers.remove(&session);
+        self.fingerprints.remove(&session);
+        if let Some(addr) = self.udp_pair.remove(&session) {
+            self.udp_pair_by_addr.remove(&addr);
+        }
+        self.crypt_states.remove(&session);
+        self.voice_route.remove(&session);
+        self.connections.remove(&session);
+        self.voice_stats.remove(&session);
+        self.traffic.remove(&session);
+        self.last_resync_request.remove(&session);
+        self.voice_targets.remove(&session);
+    }
 }
 
 impl ServerState {
@@ -339,6 +374,8 @@ impl ServerState {
         }
         Ok(Self {
             roster: Default::default(),
+            admission: Default::default(),
+            discovery: Default::default(),
             actions: Default::default(),
             inner: Arc::new(RwLock::new(initial)),
             cfg,
@@ -530,6 +567,8 @@ impl ServerState {
         });
         if let Some(a) = &account {
             a.verify(auth.password.as_deref(), cert).await?;
+        } else if self.cfg.registered_only {
+            return Err(crate::proto::mumble::reject::RejectType::None);
         } else if self.cfg.password.is_some()
             && self.cfg.password.as_deref() != auth.password.as_deref()
         {
@@ -650,6 +689,10 @@ impl ServerState {
         Some(g)
     }
     pub(super) async fn close_storage(&self) -> Result<(), String> {
+        if self.cfg.managed_directory.is_none() {
+            return Ok(());
+        }
+        let _cut = self.roster.lock().await;
         let store = self.inner.write().await.store.take();
         if let Some(store) = store {
             drop(store.writer);
@@ -662,23 +705,32 @@ impl ServerState {
         &self,
         admission: &Admission,
         account: Option<&super::managed::Account>,
-    ) -> bool {
-        let mut g = self.inner.write().await;
-
-        let Some(store) = g.store.as_mut() else {
-            return true;
+        cut: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let g = self.inner.read().await;
+        let Some(store) = g.store.as_ref() else {
+            return Some(cut);
         };
         let user = &admission.user;
-        if store.data.find(user.name.as_deref().unwrap_or_default()) != account {
-            return false;
+        if store.data.find(user.name.as_deref()?) != account {
+            return None;
         }
         let mut next = store.data.clone();
-
         if let Some(a) = user.user_id.and_then(|id| next.by_id(id)) {
             a.last_channel = Some(user.channel_id);
             a.seen = Some(super::managed::now());
         }
-        self.persist(g, next).await.is_some()
+        drop(g);
+        // A handshake deadline may cancel the waiter, never the publication.
+        // The task owns the serialization guard but cannot admit a session.
+        let state = self.clone();
+        tokio::spawn(async move {
+            let g = state.inner.write().await;
+            drop(state.persist(g, next).await?);
+            Some(cut)
+        })
+        .await
+        .ok()?
     }
 
     pub(super) async fn save_profile(
@@ -714,6 +766,7 @@ impl ServerState {
         }
         let data = &g.store.as_ref()?.data;
         let mut changes = Vec::new();
+        let mut revoked = Vec::new();
         let response = match request {
             MumbleMessage::QueryUsers(query) => {
                 let mut out = QueryUsers::default();
@@ -790,7 +843,11 @@ impl ServerState {
                         g.user_names.remove(&old.to_ascii_lowercase());
                         g.user_names.insert(new.to_ascii_lowercase(), session);
                     } else {
-                        user.user_id = None;
+                        // Remove every route under the same lock as publication.
+                        let stop = g.stalled.remove(&session);
+                        let tx = g.conns.get(&session).cloned();
+                        g.detach(session);
+                        revoked.push((session, stop, tx));
                     }
                 }
                 None
@@ -802,11 +859,27 @@ impl ServerState {
             self.send_to(caller, msg).await;
         }
         let invalidate = !changes.is_empty();
-        for change in changes {
+        for (session, stop, tx) in revoked {
+            let notice = MumbleMessage::UserRemove(crate::proto::mumble::UserRemove {
+                session,
+                actor: Some(caller),
+                reason: Some("Registration revoked".into()),
+                ban: Some(false),
+            });
+            if let Some(tx) = tx {
+                let _ = tx.try_send(notice.clone());
+            }
+            if let Some(stop) = stop {
+                let _ = stop.send(true);
+            }
+            self.broadcast_except(session, notice).await;
+        }
+        for change in changes.into_iter().filter(|change| change.name.is_some()) {
             self.broadcast_except(0, MumbleMessage::UserState(change))
                 .await;
         }
         if invalidate {
+            self.expire_rooms().await;
             self.invalidate().await;
         }
         Some(())
@@ -917,34 +990,7 @@ impl ServerState {
 
     pub async fn remove_user(&self, session: SessionId) {
         let mut g = self.inner.write().await;
-        if let Some(info) = g.users.remove(&session) {
-            if let Some(name) = info.name {
-                g.user_names.remove(&name.to_ascii_lowercase());
-            }
-            if let Some(members) = g.channel_members.get_mut(&info.channel_id) {
-                members.remove(&session);
-            }
-        }
-        g.listeners.remove(&session);
-        g.conns.remove(&session);
-        g.stalled.remove(&session);
-        g.crypt.remove(&session);
-        g.groups.remove(&session);
-        g.plugin_contexts.remove(&session);
-        g.bots.remove(&session);
-        g.certificates.remove(&session);
-        g.peers.remove(&session);
-        g.fingerprints.remove(&session);
-        if let Some(addr) = g.udp_pair.remove(&session) {
-            g.udp_pair_by_addr.remove(&addr);
-        }
-        g.crypt_states.remove(&session);
-        g.voice_route.remove(&session);
-        g.connections.remove(&session);
-        g.voice_stats.remove(&session);
-        g.traffic.remove(&session);
-        g.last_resync_request.remove(&session);
-        g.voice_targets.remove(&session);
+        g.detach(session);
         drop(g);
         self.expire_rooms().await;
     }
@@ -1866,6 +1912,83 @@ mod tests {
     use super::*;
     use crate::proto::mumble::voice_target::Target;
     use crate::server::config::ServerConfig;
+
+    #[cfg(feature = "managed")]
+    #[tokio::test]
+    async fn cancelled_login_publishes_before_next_edit() {
+        use crate::proto::mumble::Authenticate;
+        let root = std::env::temp_dir().join(format!("cancel-{}", rand::random::<u128>()));
+        let secret = format!("{:x}", rand::random::<u128>());
+        crate::server::bootstrap(&root, "Owner", &secret, false).unwrap();
+        let cfg = ServerConfig {
+            managed_directory: Some(root.clone()),
+            ..Default::default()
+        };
+        let state = ServerState::new(cfg.clone()).unwrap();
+        let auth = Authenticate {
+            username: Some("Owner".into()),
+            password: Some(secret),
+            ..Default::default()
+        };
+        let account = state.authenticate(&auth, &[]).await.unwrap();
+        let admission = state
+            .reserve_account("Owner", &[], account.as_ref())
+            .await
+            .unwrap();
+        // Intercept the request at the worker boundary. No sleep or I/O timing assumptions.
+        let (delay, jobs) = std::sync::mpsc::channel();
+        let writer = std::mem::replace(
+            &mut state.inner.write().await.store.as_mut().unwrap().writer,
+            delay,
+        );
+        let login = state.clone();
+        let waiter = tokio::spawn(async move {
+            let cut = login.roster.clone().lock_owned().await;
+            let _ = login.confirm_login(&admission, account.as_ref(), cut).await;
+        });
+        let job = tokio::task::spawn_blocking(move || {
+            jobs.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        waiter.abort();
+        let _ = waiter.await;
+        state.inner.write().await.store.as_mut().unwrap().writer = writer.clone();
+        writer.send(job).unwrap();
+        drop(writer);
+        let guard = state.roster.lock().await;
+        assert_eq!(state.user_count().await, 0);
+        let published = state.authenticate(&auth, &[]).await.unwrap().unwrap();
+        assert!(published.seen.is_some(), "committed login not published");
+        drop(guard);
+        let ordinary = state.reserve_account("Guest", &[], None).await.unwrap();
+        let cut = state.roster.clone().lock_owned().await;
+        let cut = state.confirm_login(&ordinary, None, cut).await.unwrap();
+        assert!(
+            state
+                .save_profile(
+                    &UserInfo {
+                        user_id: Some(0),
+                        ..UserInfo::new(1, 0)
+                    },
+                    &crate::proto::mumble::UserState {
+                        comment: Some("after".into()),
+                        ..Default::default()
+                    }
+                )
+                .await
+        );
+        drop(cut);
+        let live = state.authenticate(&auth, &[]).await.unwrap().unwrap();
+        assert_eq!(live.comment.as_deref(), Some("after"));
+        assert_eq!(live.seen, published.seen);
+        state.close_storage().await.unwrap();
+        let restart = ServerState::new(cfg).unwrap();
+        assert!(restart.authenticate(&auth, &[]).await.unwrap().as_ref() == Some(&live));
+        restart.close_storage().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn ruling_slow_queue() {

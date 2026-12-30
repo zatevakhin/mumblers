@@ -304,7 +304,9 @@ async fn verified_control_only_client_certificate_policy() {
         assert!(matches!(
             wrong.connect().await,
             Err(mumblers::MumbleError::Tls(
-                rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName)
+                rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::NotValidForNameContext { .. }
+                )
             ))
         ));
         let mut anonymous = MumbleConnection::new(cfg.clone().username("anonymous").build());

@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use mumblers::server::{ChannelConfig, MumbleServer, ServerConfig};
 use rcgen::generate_simple_self_signed;
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivatePkcs8KeyDer};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -31,6 +32,9 @@ enum Command {
     },
     /// Start the Mumble server using a TOML configuration file.
     Serve {
+        /// Poll a non-secret renewal marker for changes every second (Unix).
+        #[arg(long)]
+        renewal_marker: Option<PathBuf>,
         /// Path to the server configuration TOML file.
         #[arg(short, long, default_value = DEFAULT_CONFIG_PATH)]
         config: PathBuf,
@@ -49,11 +53,14 @@ enum Command {
     },
 }
 
-#[tokio::main]
+#[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Serve { config } => serve(&config).await?,
+        Command::Serve {
+            config,
+            renewal_marker,
+        } => serve(&config, renewal_marker).await?,
         Command::Bootstrap {
             config,
             name,
@@ -91,7 +98,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
-async fn serve(config_path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+#[cfg(target_os = "linux")]
+fn notify_ready() -> io::Result<()> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+    if let Some(path) = std::env::var_os("NOTIFY_SOCKET") {
+        let address = match path.as_bytes().strip_prefix(b"@") {
+            Some(name) => SocketAddr::from_abstract_name(name)?,
+            None => SocketAddr::from_pathname(path)?,
+        };
+        UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address)?;
+    }
+    Ok(())
+}
+
+async fn serve(
+    config_path: &Path,
+    renewal_marker: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if !cfg!(unix) && renewal_marker.is_some() {
+        return Err("--renewal-marker requires Unix".into());
+    }
     init_tracing();
     let config_str = fs::read_to_string(config_path)
         .map_err(|err| format!("failed to read config at {}: {err}", config_path.display()))?;
@@ -104,16 +133,61 @@ async fn serve(config_path: &Path) -> Result<(), Box<dyn std::error::Error + Sen
         .ok_or("private_key path missing from config")?;
     cfg.managed_directory = cfg.managed_directory.map(|d| config_dir.join(d));
     let ca = cfg.client_ca.as_ref().map(|p| config_dir.join(p));
-    let tls = build_tls_config(&cert_path, &key_path, ca.as_deref())?;
-
-    let server = MumbleServer::new(cfg, tls);
+    let load = move || {
+        let cert = cert_path.clone();
+        let key = key_path.clone();
+        let ca = ca.clone();
+        tokio::task::spawn_blocking(move || build_tls_config(&cert, &key, ca.as_deref()))
+    };
+    #[cfg(unix)]
+    let mut previous = match &renewal_marker {
+        Some(path) => tokio::fs::metadata(path)
+            .await
+            .and_then(|m| m.modified())
+            .ok(),
+        None => None,
+    };
+    let server = MumbleServer::new(cfg, load().await??);
+    #[cfg(unix)]
+    use tokio::signal::unix::{signal, SignalKind};
+    #[cfg(unix)]
+    let (mut term, mut reload, mut health) = (
+        signal(SignalKind::terminate())?,
+        signal(SignalKind::hangup())?,
+        signal(SignalKind::user_defined1())?,
+    );
     let shutdown = server.serve().await?;
-
+    // Only now are TLS, managed storage and both listeners initialized.
+    #[cfg(target_os = "linux")]
+    notify_ready()?;
     #[cfg(unix)]
     let stop = async {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut term = signal(SignalKind::terminate())?;
-        tokio::select! { result=tokio::signal::ctrl_c()=>result, _=term.recv()=>Ok(()) }
+        let since = std::time::Instant::now();
+        let mut rotations = 0u64;
+        let mut failures = 0u64;
+        let mut poll = tokio::time::interval(std::time::Duration::from_secs(1));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                result=tokio::signal::ctrl_c()=>break result,
+                _=term.recv()=>break Ok(()),
+                _=health.recv()=>{if let Some(active)=shutdown.active_sessions().await{tracing::info!(target:"mumblers::health",ready=true,active,uptime_secs=since.elapsed().as_secs(),rotations,failures,"local health");}},
+                _=async{
+                    loop {tokio::select!{
+                        _=reload.recv()=>break,
+                        _=poll.tick(),if renewal_marker.is_some()=>{
+                            if let Ok(stamp)=tokio::fs::metadata(renewal_marker.as_ref().unwrap()).await.and_then(|m|m.modified()){
+                                if previous!=Some(stamp){previous=Some(stamp);break;}
+                            }
+                        }
+                    }}
+                }=>{
+                    let accepted=match load().await{Ok(Ok(next))=>shutdown.replace_tls(next).is_ok(),_=>false};
+                    if accepted{rotations+=1;}else{failures+=1;}
+                    tracing::info!(target:"mumblers::audit",operation="reload_tls",accepted,"control decision");
+                }
+            }
+        }
     };
     #[cfg(not(unix))]
     let stop = tokio::signal::ctrl_c();
@@ -230,6 +304,22 @@ fn resolve_path(base: &Path, raw: Option<&str>) -> Option<PathBuf> {
     }
 }
 
+#[derive(Debug)]
+struct ValidCertificate {
+    key: Arc<rustls::sign::CertifiedKey>,
+    start: std::time::SystemTime,
+    end: std::time::SystemTime,
+}
+impl rustls::server::ResolvesServerCert for ValidCertificate {
+    fn resolve(
+        &self,
+        _: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let now = std::time::SystemTime::now();
+        (self.start <= now && now <= self.end).then(|| self.key.clone())
+    }
+}
+
 fn build_tls_config(
     cert_path: &Path,
     key_path: &Path,
@@ -238,20 +328,41 @@ fn build_tls_config(
     let cert_pem = fs::read(cert_path)?;
     let key_pem = fs::read(key_path)?;
 
-    let mut cert_cursor = std::io::Cursor::new(&cert_pem);
-    let certs_iter = rustls_pemfile::certs(&mut cert_cursor);
+    let certs_iter = CertificateDer::pem_slice_iter(&cert_pem);
     let certs: Vec<_> = certs_iter.collect::<Result<_, _>>()?;
 
-    let mut key_cursor = std::io::Cursor::new(&key_pem);
-    let keys_iter = rustls_pemfile::pkcs8_private_keys(&mut key_cursor);
+    let keys_iter = PrivatePkcs8KeyDer::pem_slice_iter(&key_pem);
     let mut keys: Vec<_> = keys_iter.collect::<Result<_, _>>()?;
     let key = keys.pop().ok_or("no private keys found in key file")?;
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key.clone_key());
-
+    use x509_cert::der::Decode;
+    let mut start = std::time::UNIX_EPOCH;
+    let mut end = None;
+    for der in &certs {
+        let validity = x509_cert::Certificate::from_der(der.as_ref())?
+            .tbs_certificate
+            .validity;
+        start = start.max(validity.not_before.to_system_time());
+        let expires = validity.not_after.to_system_time();
+        end = Some(end.map_or(expires, |previous: std::time::SystemTime| {
+            previous.min(expires)
+        }));
+    }
+    let end = end.ok_or("missing certificate")?;
+    let now = std::time::SystemTime::now();
+    if now < start || now > end {
+        return Err("server chain outside validity interval".into());
+    }
+    let key = rustls::sign::CertifiedKey::from_der(
+        certs,
+        key,
+        &rustls::crypto::ring::default_provider(),
+    )?;
+    key.keys_match()?;
     let builder = rustls::ServerConfig::builder();
     let builder = if let Some(path) = ca {
         let mut roots = rustls::RootCertStore::empty();
-        for cert in rustls_pemfile::certs(&mut io::BufReader::new(fs::File::open(path)?)) {
+        for cert in CertificateDer::pem_file_iter(path)? {
             roots.add(cert?)?;
         }
         let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
@@ -261,7 +372,13 @@ fn build_tls_config(
     } else {
         builder.with_no_client_auth()
     };
-    let config = builder.with_single_cert(certs, key)?;
+    let mut config = builder.with_cert_resolver(Arc::new(ValidCertificate {
+        key: Arc::new(key),
+        start,
+        end,
+    }));
+    // Resumption would bypass the fresh certificate validity check.
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     Ok(Arc::new(config))
 }
 
@@ -308,6 +425,15 @@ fn publish(files: &[(&Path, &[u8])], force: bool) -> io::Result<()> {
         }
     }
     result
+}
+
+#[cfg(all(test, not(unix)))]
+#[tokio::test]
+async fn unsupported_marker_precedes_config_io() {
+    let error = serve(Path::new("missing"), Some("renewed".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "--renewal-marker requires Unix");
 }
 
 fn init_tracing() {

@@ -231,9 +231,7 @@ impl Store {
                     let result = path(&dir)
                         .and_then(|_| write(&mut disk, &next))
                         .map(|_| next);
-                    if reply.send(result).is_err() {
-                        break;
-                    }
+                    let _ = reply.send(result);
                 }
                 drop(disk);
                 let _ = done.send(());

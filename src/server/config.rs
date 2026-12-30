@@ -52,6 +52,7 @@ pub struct ServerConfig {
     pub client_ca: Option<std::path::PathBuf>,
     pub docs_extensions: bool,
     pub paused_admission: bool,
+    pub registered_only: bool,
     /// Group to accepted access tokens. Never selected by display name.
     pub groups: std::collections::BTreeMap<String, Vec<String>>,
     pub permissions: Vec<PermissionRule>,
@@ -59,6 +60,16 @@ pub struct ServerConfig {
     pub links: Vec<[String; 2]>,
     /// Total time for TLS and login, from TCP accept.
     pub handshake_timeout_secs: u32,
+    pub connection_budget: u32,
+    pub tracked_sources: u32,
+    pub attempts_per_second: u32,
+    pub attempts_per_ip: u32,
+    pub auth_failures: u32,
+    pub auto_ban_secs: u32,
+    pub discovery_loopback_only: bool,
+    pub discovery_per_second: u32,
+    pub control_per_second: u32,
+    pub admin_per_second: u32,
     pub max_pending: u32,
     pub max_pending_per_ip: u32,
     /// Authenticated control inactivity limit in seconds.
@@ -111,10 +122,21 @@ impl Default for ServerConfig {
             client_ca: None,
             docs_extensions: false,
             paused_admission: false,
+            registered_only: false,
             groups: Default::default(),
             permissions: Vec::new(),
             links: Vec::new(),
             handshake_timeout_secs: 30,
+            connection_budget: 512,
+            tracked_sources: 4096,
+            attempts_per_second: 128,
+            attempts_per_ip: 32,
+            auth_failures: 8,
+            auto_ban_secs: 60,
+            discovery_loopback_only: true,
+            discovery_per_second: 16,
+            control_per_second: 256,
+            admin_per_second: 64,
             max_pending: 64,
             max_pending_per_ip: 8,
             idle_timeout_secs: default_idle_timeout(),
@@ -200,6 +222,28 @@ impl ServerConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.control_per_second < 2 {
+            return Err(
+                "control_per_second must allow Version and Authenticate (minimum 2)".into(),
+            );
+        }
+        if !(1..=4096).contains(&self.connection_budget)
+            || !(1..=65536).contains(&self.tracked_sources)
+            || [
+                self.attempts_per_second,
+                self.attempts_per_ip,
+                self.auth_failures,
+                self.auto_ban_secs,
+                self.control_per_second,
+                self.admin_per_second,
+            ]
+            .contains(&0)
+        {
+            return Err("invalid admission or control budget".into());
+        }
+        if self.registered_only && self.managed_directory.is_none() {
+            return Err("registered_only requires managed_directory".into());
+        }
         if self.paused_admission && !self.docs_extensions {
             return Err("paused_admission requires docs_extensions".into());
         }

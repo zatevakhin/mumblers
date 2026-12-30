@@ -177,6 +177,82 @@ whole attempt through `ServerSync`, including resolution, TCP, TLS and authentic
 Partial progress does not restart the clock. Expiry returns `MumbleError::Timeout`;
 certificate validation errors return `MumbleError::Tls`. Reconnection is caller-controlled.
 
+### Admission and traffic budgets
+
+Fixed one-second windows admit `attempts_per_second = 128` globally and
+`attempts_per_ip = 32` per canonical address before TLS. `tracked_sources = 4096`
+(maximum 65536) bounds tracking. A full table refuses unseen sources until
+expiry. `auth_failures = 8` credential refusals in a 60-second window suppress
+new connections from that address for `auto_ban_secs = 60`. This is in memory,
+separate from administrative bans; shared addresses share the budget.
+
+Each session has `control_per_second = 256` (minimum 2 for login) and `admin_per_second = 64`
+(the latter includes UserState, tokens, object requests and management).
+Excess controls, including tunneled pings, receive PermissionDenied. Audio uses the
+existing voice budgets. Unauthenticated discovery defaults to loopback only
+(`discovery_loopback_only = true`) and `discovery_per_second = 16` globally;
+set `discovery = false` to disable it. Review these settings before upgrades.
+
+### Local supervision
+
+`connection_budget` (default 512, range 1–4096) caps concurrent connection
+tasks including pending logins. Set it above `max_users` to leave room for
+handshakes. The daemon uses two Tokio workers. The NixOS unit additionally
+defaults to 200% CPU, 1 GiB memory, 128 tasks and 2048 file descriptors;
+review these limits against measured usage. Outside systemd supply equivalent
+limits through the supervisor. These defaults are not capacity guarantees.
+
+On Unix send SIGUSR1 to the daemon for a `mumblers::health` log event with
+uptime, active sessions and successful/failed TLS reload counts. No monitoring
+socket is opened. Stage the new certificate chain and matching PKCS#8 key at
+the configured paths with private permissions; check hostname, expiry and
+trust separately. SIGHUP (`systemctl reload mumblersd` for the unit) reloads
+TLS files including the client CA, **not** TOML. Check the `reload_tls` audit
+result and verify a new trusted login. Parse or key mismatch failure retains
+the old configuration; replace invalid files before restarting. Existing
+sessions keep their original TLS settings.
+
+For automatic renewal on Unix, enable `services.mumblersd.automaticRenewal`
+(default false) or pass `serve --renewal-marker PATH` (rejected on non-Unix).
+Before installing anything, the external publisher must verify the exact
+candidate with a standard server certificate verifier against the intended
+clients' trust roots, server purpose, current time and expected DNS name or
+IP. Supply the leaf first and all needed intermediates; do not rely on cached
+issuers. Check the matching PKCS#8 key. If verification fails or the intended
+trust policy is unknown, do not publish or signal renewal. `client_ca` verifies
+client identities; it is not the trust store for the server certificate.
+
+Install the verified chain and key at the TOML paths inside the service
+StateDirectory, preserving private permissions and service ownership.
+Only after publishing both, update the modification time of `renewed` there
+(or the specified marker). The daemon polls every second, not on file writes
+alone. Reload acceptance and the health `rotations` counter mean local
+validation succeeded, not that clients trust the chain: even a leaf without
+a required intermediate may load. Verify a fresh trusted connection. On local
+failure `failures` increases and the previous pair stays in memory. Repair the files
+and update the marker again. Validity dates are checked at load and at new
+handshakes; expired chains cannot serve new logins. Server session resumption
+is disabled so handshakes enforce that check. Existing connections survive.
+Do not schedule publication concurrently with offline backups.
+
+Embedding applications passing a rustls configuration must use rustls 0.23
+and tokio-rustls 0.26. The workspace selects ring and TLS 1.2/1.3. Applications
+enabling additional providers should explicitly select a default provider.
+The optional audio feature uses opus 0.4; consumers matching its wrapped error
+type should align versions.
+
+The Linux-only endurance check owns a private daemon and requires a loopback-only
+network namespace. Inside that namespace run `MUMBLERS_TIER=smoke cargo test
+--locked --test management bounded_endurance -- --ignored --nocapture`.
+The smoke tier uses three clients for three seconds. Separate supervised tiers
+`50`, `100`, `250` run one minute each; `soak` runs 50 clients for 24 hours.
+The check samples procfs every 200 ms during ramp, waits and recovery. These
+are measured peaks only; CPU is unavailable until a full second elapses.
+The stop conditions are 768 MiB RSS, 1024 file
+descriptors, 200% sampled CPU, or a five-second response deadline. It checks
+each session with a fresh reply and exact roster before and after reconnect,
+then checks descriptor recovery and a clean login before daemon shutdown.
+
 ### Private managed operation (prototype)
 
 Configured-only servers require no database. Embedded users can build with
@@ -212,8 +288,20 @@ For directory management send `MumbleMessage::QueryUsers` with IDs or names;
 `MumbleEvent::QueryUsers` returns aligned canonical pairs. Send an empty
 `UserList` for registration IDs, names, last login and last channel. An owner
 can submit a batch of IDs with new names to rename, or without names to
-unregister. ID 0 is protected. Active users receive `UserState`; the unregister
-sentinel clears their registered ID without disconnecting the guest.
+unregister. ID 0 is protected. A committed unregister disconnects the active
+session and removes its routing. It is not a permanent ban. Unless
+`registered_only = true` (managed mode only), the former member can reconnect
+as a guest without account rights. `allow_anonymous` controls empty names,
+not guest access. Enable registered-only access after enrollment.
+
+With `client_ca`, rustls checks the client chain and validity at handshake.
+An expired leaf must be replaced, not accepted on name alone. For renewal,
+use a private enrollment window, revoke the old registration, enroll the
+replacement through the verified guest workflow, then restore registered-only
+mode. This creates a new ID: reapply authorized group membership explicitly.
+Established TLS connections are not periodically revalidated; revoke to end one.
+Use `RUST_LOG=mumblers::audit=info` for structured operation and accepted/denied
+fields only. Audit decisions contain no peer names, IPs, tokens or payloads.
 
 Live owner edits use `ChannelState` (omit ID to create under `parent`, supply
 ID for a delta), `links_add` / `links_remove`, and `ChannelRemove` for leaves.
@@ -276,16 +364,71 @@ accessible only to the service. Never put secrets in `settings`.
 
 1. Stop the service and wait for clean exit. Do not copy a running database.
 2. Save `managed.redb`, the private source TOML, TLS key, certificate and trust
-   bundle as one encrypted backup. Record schema 1, the executable revision
-   and checksums inside the backup. Protect it like the original credentials.
+   bundle as one encrypted backup. For both manual and scheduled bundles,
+   record schema 1, the matching executable revision and the ciphertext SHA-256
+   in a separate trusted record keyed by bundle name. Neither tool records
+   this provenance for you. Protect it and the backup like the originals.
 3. For owner rotation use the same bootstrap command with `--rotate` and new
    private input while stopped. Change guest secrets in the source TOML.
-4. For restore or rollback, verify checksums, stage a separate private
+4. For restore or rollback, verify the external record, stage a separate private
    directory with the matching executable and complete snapshot, and restore
    ownership (0700 directory, 0600 files). Never bootstrap over existing data.
    Check the TLS identity, owner login, room permissions and an enrolled
    profile on loopback before reopening access. An older backup also rolls
    back credential rotations, bans and ACLs; reconcile them first.
+
+#### Encrypted offline tooling
+
+On Linux use Python 3.11+ and age (`nix shell --inputs-from . nixpkgs#age`).
+Use an external recipient list for encryption and a protected identity file
+for decryption; pass only filenames. With the daemon stopped and no concurrent
+configuration edits, run `python3 tools/managed_backup.py backup SERVICE_DIR
+BACKUP.age RECIPIENTS_FILE`. The directory must contain `mumblers.toml` with
+relative managed and TLS paths. The utility takes an exclusive database lock
+and streams the TOML, TLS files and database into age without a plaintext tar.
+It requires private regular files. Keep output outside the service directory
+on a filesystem supporting hard links. Only complete, synced ciphertext is
+linked at the requested name; existing files are never replaced.
+
+Run `python3 tools/managed_backup.py restore BACKUP.age NEW_DIR IDENTITY_FILE`
+under a private parent. Only a fresh directory is accepted; decryption must
+finish before publication. Use a trusted backup source and verify the external
+checksum and executable revision. The bundle does not capture environment
+overrides or systemd settings. Reapply those separately. Use the offline
+procedure above to test and switch over. Do not start a second production unit.
+
+The restore CLI unwinds its private staging directory and reaps age on TERM,
+INT or HUP. After SIGKILL, a crash or power loss, assume plaintext may remain.
+Keep the parent private, confirm the restore and child have stopped, identify
+that operation's `.mumblers-restore-*` directory by ownership and contents,
+and remove only that verified staging directory before retrying. Never sweep
+other jobs' directories. If publication already completed, verify the result.
+
+#### Scheduled downtime (NixOS, opt-in)
+
+`services.mumblersd.backup.enable = true` requires `privateConfigFile` and
+`backup.recipientsFile`, both absolute runtime path strings outside the store.
+Only the public age recipients list is loaded into the backup unit. Keep the
+private decryption identity offline. `backup.calendar` defaults to `daily`;
+the persistent systemd timer can catch up after boot. `backup.keep` defaults
+to seven successful bundles (1–365) in `/var/lib/mumblersd-backups`.
+
+**Every active backup disconnects clients.** The oneshot stops the service,
+locks the database, encrypts the staged TOML and its relative files, then
+starts the service if previously active. The Linux `Type=notify` unit waits
+for TLS, storage and TCP/UDP startup before reporting ready. Failed startup
+blocks publication and pruning. `ExecStopPost` retries a pending restart;
+if that fails the runtime marker survives subsequent jobs until recovery or
+reboot. Repair the cause and verify service readiness before retrying the job.
+An inactive unit stays inactive. Only successful bundles replace old ones. Inspect `mumblersd-backup.service` and the daemon
+journal for errors; a failed service start still requires operator recovery.
+The timer is not a guarantee against a host outage. Use an external protected
+copy for disaster recovery. Before enabling, verify that `/var/lib/mumblersd`
+contains the private staged `mumblers.toml` and all matching relative files
+(mode 0600, including certificates). Restore offline to a fresh directory as
+above. Restore the TOML to the external `privateConfigFile` source as well;
+the unit stages that source again on each start. Restore the other files
+under StateDirectory with their original ownership. Do not mix generations.
 
 #### Storage portability
 

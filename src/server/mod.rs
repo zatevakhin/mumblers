@@ -1,6 +1,7 @@
 //! Minimal in-crate Mumble-compatible server scaffolding.
 
 mod config;
+mod limits;
 mod managed;
 #[cfg(feature = "managed")]
 pub use managed::bootstrap;
@@ -73,6 +74,7 @@ impl Drop for Permit {
 #[derive(Clone)]
 pub struct ShutdownHandle {
     state: std::sync::Weak<ServerState>,
+    tls: watch::Sender<Arc<TlsServerConfig>>,
     tx: watch::Sender<bool>,
     completion: watch::Receiver<Option<Result<(), String>>>,
     local_addr: SocketAddr,
@@ -87,6 +89,15 @@ pub struct Invocation {
 }
 
 impl ShutdownHandle {
+    /// Replace the TLS configuration for future handshakes only.
+    pub fn replace_tls(&self, tls: Arc<TlsServerConfig>) -> Result<(), &'static str> {
+        self.tls.send(tls).map_err(|_| "server stopped")
+    }
+    /// Local health data; no identities, content or network endpoint.
+    pub async fn active_sessions(&self) -> Option<usize> {
+        Some(self.state.upgrade()?.user_count().await)
+    }
+
     /// Register a named action and its required target permission mask (root for server).
     pub async fn add_action(
         &self,
@@ -230,7 +241,9 @@ impl MumbleServer {
         tracing::info!(tcp=%local_addr,udp=%udp_addr,"server listening");
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (done, completion) = watch::channel(None);
+        let (tls, active_tls) = watch::channel(self.tls);
         let handle = ShutdownHandle {
+            tls,
             state: Arc::downgrade(&state),
             completion,
             tx: shutdown_tx,
@@ -240,7 +253,7 @@ impl MumbleServer {
 
         tokio::spawn(async move {
             let udp = state.udp.clone();
-            let result = Self::accept_loop(listener, self.tls, state.clone(), shutdown_rx).await;
+            let result = Self::accept_loop(listener, active_tls, state.clone(), shutdown_rx).await;
             let result = result.and(state.close_storage().await);
             // An action may retain the shared state beyond the accept loop.
             udp.lock().await.take();
@@ -252,7 +265,7 @@ impl MumbleServer {
 
     async fn accept_loop(
         listener: TcpListener,
-        tls: Arc<TlsServerConfig>,
+        tls: watch::Receiver<Arc<TlsServerConfig>>,
         state: Arc<ServerState>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<(), String> {
@@ -270,8 +283,10 @@ impl MumbleServer {
                 }
                 accepted=listener.accept()=>{
                     let (sock,peer)=match accepted {Ok(pair)=>pair,Err(e)=>break Err(format!("TCP listener: {e}"))};
+                    if sessions.len()>=state.cfg.connection_budget as usize{continue;}
+                    if !state.admission.lock().unwrap().accept(&state.cfg,peer.ip(),std::time::Instant::now()){continue;}
                     let Some(permit)=Permit::acquire(&pending,&state.cfg,peer.ip()) else{continue};
-                    let tls=tls.clone();let state=(*state).clone();
+                    let tls=tls.borrow().clone();let state=(*state).clone();
                     sessions.spawn(async move {
                         if let Err(err)=conn::handle_connection(sock,peer,tls,state,permit).await {tracing::debug!(%peer,error=?err,"connection closed");}
                     });

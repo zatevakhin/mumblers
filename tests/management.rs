@@ -20,6 +20,7 @@ struct Fixture {
     port: u16,
     child: Option<Child>,
     server: CertificateDer<'static>,
+    ca: rcgen::Certificate,
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
     secret: String,
@@ -60,13 +61,14 @@ impl Fixture {
             server: server.serialize_der().unwrap().into(),
             cert: client.serialize_der_with_signer(&ca).unwrap().into(),
             key: PrivateKeyDer::Pkcs8(client.serialize_private_key_der().into()),
+            ca,
             secret: format!("{:x}", rand::random::<u128>()),
             guest: format!("{:x}", rand::random::<u128>()),
         };
         for (file, data) in [
             ("server.pem", server.serialize_pem().unwrap()),
             ("key.pem", server.serialize_private_key_pem()),
-            ("ca.pem", ca.serialize_pem().unwrap()),
+            ("ca.pem", f.ca.serialize_pem().unwrap()),
         ] {
             fs::write(f.root.join(file), data).unwrap();
         }
@@ -98,6 +100,9 @@ impl Fixture {
                 .spawn()
                 .unwrap(),
         );
+        self.ready().await;
+    }
+    async fn ready(&mut self) {
         tokio::time::timeout(WAIT, async {
             loop {
                 assert!(
@@ -1040,6 +1045,671 @@ async fn live_rooms() {
 }
 
 #[tokio::test]
+async fn expired_and_renewed_certificate() {
+    let mut f = Fixture::new();
+    f.bootstrap();
+    f.start().await;
+    let owner = f.login("Owner", false).await;
+    let issue = |expired| {
+        let mut params = rcgen::CertificateParams::default();
+        if expired {
+            params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+        }
+        let leaf = rcgen::Certificate::from_params(params).unwrap();
+        (
+            CertificateDer::from(leaf.serialize_der_with_signer(&f.ca).unwrap()),
+            PrivateKeyDer::Pkcs8(leaf.serialize_private_key_der().into()),
+        )
+    };
+    let (old_cert, old_key) = issue(true);
+    let (new_cert, new_key) = issue(false);
+    f.cert = old_cert;
+    f.key = old_key;
+    assert!(f.client("Renewed", &f.guest, true).connect().await.is_err());
+    f.cert = new_cert;
+    f.key = new_key;
+    let mut member = f.login("Renewed", true).await;
+    let sid = member.state().await.session_id;
+    let mut events = member.subscribe_events();
+    owner
+        .send_message(Msg::UserState(UserState {
+            session: sid,
+            user_id: Some(0),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let Some(MumbleEvent::UserState(update)) = wait_for_event(
+        &mut events,
+        WAIT,
+        |e| matches!(e,MumbleEvent::UserState(u) if u.session==sid&&u.user_id.is_some()),
+    )
+    .await
+    else {
+        panic!()
+    };
+    f.terminate();
+    let path = f.root.join("mumblers.toml");
+    let cfg = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("registered_only=true\n{cfg}")).unwrap();
+    f.start().await;
+    member.reconnect().await.unwrap();
+    let state = member.state().await;
+    assert_eq!(
+        state.users[&state.session_id.unwrap()].user_id,
+        update.user_id
+    );
+    assert!(matches!(
+        f.client("Guest", &f.guest, false).connect().await,
+        Err(MumbleError::Rejected { .. })
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "private loopback namespace only; requires an explicit approved tier"]
+async fn bounded_endurance() {
+    assert!(
+        fs::read_to_string("/proc/net/dev")
+            .unwrap()
+            .lines()
+            .skip(2)
+            .all(|s| s.trim_start().starts_with("lo:")),
+        "isolated loopback required"
+    );
+    let (count, seconds) = match std::env::var("MUMBLERS_TIER").as_deref() {
+        Ok("smoke") => (3, 3),
+        Ok("50") => (50, 60),
+        Ok("100") => (100, 60),
+        Ok("250") => (250, 60),
+        Ok("soak") => (50, 86400),
+        _ => panic!("choose an approved tier"),
+    };
+    run_tier(count, seconds, 786432).await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "private loopback namespace only"]
+async fn resource_stop_cleanup() {
+    assert!(fs::read_to_string("/proc/net/dev")
+        .unwrap()
+        .lines()
+        .skip(2)
+        .all(|s| s.trim_start().starts_with("lo:")));
+    assert_eq!(run_tier(3, 3, 1).await, Err("resource limit"));
+}
+
+#[cfg(target_os = "linux")]
+async fn run_tier(count: usize, seconds: u64, rss_limit: u64) -> Result<(), &'static str> {
+    use std::{collections::HashSet, time::Instant};
+    let mut f = Fixture::new();
+    f.bootstrap();
+    f.start().await;
+    let pid = f.child.as_ref().unwrap().id();
+    let descriptors = || fs::read_dir(format!("/proc/{pid}/fd")).unwrap().count() as u64;
+    let initial = descriptors();
+    let hz = String::from_utf8(
+        Command::new("getconf")
+            .arg("CLK_TCK")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .parse::<f64>()
+    .unwrap();
+    let mut peak = (0u64, 0u64, None::<u64>);
+    let mut samples = 0;
+    let mut last = None;
+    let mut sample = || {
+        let prefix = PathBuf::from(format!("/proc/{pid}"));
+        let stat = fs::read_to_string(prefix.join("stat")).unwrap();
+        let ticks = stat
+            .split_whitespace()
+            .skip(13)
+            .take(2)
+            .map(|s| s.parse::<u64>().unwrap())
+            .sum::<u64>();
+        let rss = fs::read_to_string(prefix.join("status"))
+            .unwrap()
+            .lines()
+            .find(|l| l.starts_with("VmRSS:"))
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        let fds = fs::read_dir(prefix.join("fd")).unwrap().count() as u64;
+        let now = Instant::now();
+        let mut cpu = None;
+        if let Some((then, old)) = last {
+            let seconds = now.duration_since(then).as_secs_f64();
+            if seconds >= 1. {
+                cpu = Some(((ticks - old) as f64 * 100. / hz / seconds) as u64);
+                last = Some((now, ticks));
+            }
+        } else {
+            last = Some((now, ticks));
+        }
+        peak = (peak.0.max(rss), peak.1.max(fds), peak.2.max(cpu));
+        samples += 1;
+        rss < rss_limit && fds < 1024 && cpu.is_none_or(|v| v < 200)
+    };
+    let exercise = async {
+        let mut peers = Vec::with_capacity(count);
+        for i in 0..count {
+            peers.push(
+                tokio::time::timeout(WAIT, f.login(&format!("Member{i}"), false))
+                    .await
+                    .unwrap(),
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut ids = HashSet::new();
+        for peer in &peers {
+            assert!(ids.insert(peer.state().await.session_id.unwrap()));
+        }
+        let mut max_ms = 0;
+        let mut rounds = 0;
+        let mut recovered = false;
+        let start = Instant::now();
+        let duration = Duration::from_secs(seconds);
+        loop {
+            let final_round = start.elapsed() >= duration;
+            if !recovered && start.elapsed() >= duration / 2 {
+                let mut departed = peers[0].subscribe_events();
+                let last = peers.last_mut().unwrap();
+                let old = last.state().await.session_id.unwrap();
+                tokio::time::timeout(WAIT, last.close())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                wait_for_event(
+                    &mut departed,
+                    WAIT,
+                    |e| matches!(e,MumbleEvent::UserRemove(r) if r.session==old),
+                )
+                .await
+                .unwrap();
+                tokio::time::timeout(WAIT, last.reconnect())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let fresh = last.state().await.session_id.unwrap();
+                assert_ne!(fresh, old);
+                assert!(ids.remove(&old));
+                assert!(ids.insert(fresh));
+                recovered = true;
+            }
+            // Every peer supplies a fresh barrier before its exact roster is checked.
+            for peer in &peers {
+                let mut events = peer.subscribe_events();
+                let began = Instant::now();
+                tokio::time::timeout(WAIT,async{
+                    peer.query_permissions(0).await.unwrap();
+                    wait_for_event(&mut events,WAIT,|e|matches!(e,MumbleEvent::PermissionQuery(q) if q.channel_id==Some(0)&&q.permissions.is_some())).await.unwrap();
+                }).await.unwrap();
+                max_ms = max_ms.max(began.elapsed().as_millis());
+                let state = peer.state().await;
+                assert!(state.is_connected);
+                assert_eq!(state.users.keys().copied().collect::<HashSet<_>>(), ids);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            rounds += 1;
+            if final_round {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(recovered);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= duration);
+        eprintln!("hold_ms={} clients={count} rounds={rounds} max_response_ms={max_ms} recovered={recovered}",elapsed.as_millis());
+        let mut observer = peers.remove(0);
+        for mut peer in peers {
+            tokio::time::timeout(WAIT, peer.close())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        tokio::time::timeout(WAIT, async {
+            while observer.state().await.users.len() != 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(WAIT, observer.close())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(WAIT, async {
+            while descriptors() > initial {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut clean = f.login("Cleanup", false).await;
+        assert_eq!(clean.state().await.users.len(), 1);
+        clean.close().await.unwrap();
+        tokio::time::timeout(WAIT, async {
+            while descriptors() > initial {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        eprintln!(
+            "sessions_remaining=0 initial_fds={initial} final_fds={}",
+            descriptors()
+        );
+    };
+    let mut cadence = tokio::time::interval(Duration::from_millis(200));
+    cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let result = {
+        tokio::pin!(exercise);
+        loop {
+            tokio::select! {biased;
+                _=cadence.tick()=>if !sample(){break Err("resource limit");},
+                ()=&mut exercise=>break Ok(()),
+            }
+        }
+    };
+    eprintln!("samples={samples} measured_peak_rss_kib={} measured_peak_fds={} measured_peak_cpu_pct={:?}",peak.0,peak.1,peak.2);
+    assert!(f.child.as_mut().unwrap().try_wait().unwrap().is_none());
+    f.terminate();
+    let root = f.root.clone();
+    drop(f);
+    assert!(!root.exists());
+    eprintln!("daemon_reaped=true fixture_removed=true");
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires age and Python 3.11 in the private devShell"]
+async fn encrypted_restore() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fixture::new();
+    f.bootstrap();
+    let service = f.root.join("source");
+    fs::create_dir(&service).unwrap();
+    fs::set_permissions(&service, fs::Permissions::from_mode(0o700)).unwrap();
+    for file in [
+        "mumblers.toml",
+        "accounts",
+        "server.pem",
+        "key.pem",
+        "ca.pem",
+    ] {
+        fs::rename(f.root.join(file), service.join(file)).unwrap();
+        if file != "accounts" {
+            fs::set_permissions(service.join(file), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+    let identity = f.root.join("external.key");
+    let recipients = f.root.join("recipients");
+    assert!(Command::new("age-keygen")
+        .arg("-o")
+        .arg(&identity)
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("age-keygen")
+        .arg("-y")
+        .arg(&identity)
+        .stdout(fs::File::create(&recipients).unwrap())
+        .status()
+        .unwrap()
+        .success());
+    let root = f.root.clone();
+    let run = |op: &str, src: &str, dest: &str, key: &std::path::Path| {
+        Command::new("python3")
+            .args(["-B", "tools/managed_backup.py", op])
+            .arg(root.join(src))
+            .arg(root.join(dest))
+            .arg(key)
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    f.root = service;
+    f.start().await;
+    let owner = f.login("Owner", false).await;
+    let member = f.login("Member", true).await;
+    let session = member.state().await.session_id.unwrap();
+    let mut events = member.subscribe_events();
+    owner
+        .send_message(Msg::UserState(UserState {
+            session: Some(session),
+            user_id: Some(0),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    wait_for_event(
+        &mut events,
+        WAIT,
+        |e| matches!(e,MumbleEvent::UserState(u) if u.session==Some(session)&&u.user_id.is_some()),
+    )
+    .await
+    .unwrap();
+    let registered = member.state().await.users[&session].user_id.unwrap();
+    assert_ne!(registered, 0);
+    assert!(!run("backup", "source", "live.age", &recipients));
+    f.terminate();
+    let path = f.root.join("mumblers.toml");
+    let cfg = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("registered_only=true\n{cfg}")).unwrap();
+    assert!(run("backup", "source", "bundle.age", &recipients));
+    let mut bytes = fs::read(root.join("bundle.age")).unwrap();
+    assert!(bytes.starts_with(b"age-encryption.org/v1"));
+    assert!(!bytes
+        .windows(f.guest.len())
+        .any(|w| w == f.guest.as_bytes()));
+    bytes.truncate(bytes.len() / 2);
+    fs::write(root.join("partial.age"), bytes).unwrap();
+    assert!(!run("restore", "partial.age", "restored", &identity));
+    assert!(!root.join("restored").exists());
+    assert!(Command::new("python3")
+        .args([
+            "-B",
+            "tests/scheduled_backup.py",
+            env!("CARGO_BIN_EXE_mumblersd")
+        ])
+        .arg(&root)
+        .arg(f.port.to_string())
+        .status()
+        .unwrap()
+        .success());
+    assert!(run("restore", "scheduled.age", "restored", &identity));
+    assert!(!run("restore", "bundle.age", "restored", &identity));
+    f.root = root.join("restored");
+    f.start().await;
+    f.login("Owner", false).await;
+    let restored = f.login("Member", true).await.state().await;
+    assert_eq!(
+        restored.users[&restored.session_id.unwrap()].user_id,
+        Some(registered)
+    );
+    assert!(
+        matches!(f.client("Visitor",&f.guest,false).connect().await,Err(MumbleError::Rejected{reason,..}) if reason=="Registration required; contact the server administrator.")
+    );
+    f.terminate();
+    f.root = root;
+}
+
+#[tokio::test]
+async fn reload_and_health() {
+    let mut f = Fixture::new();
+    f.bootstrap();
+    let log = f.root.join("status");
+    f.child = Some(
+        f.command()
+            .env("NO_COLOR", "1")
+            .env("RUST_LOG", "mumblers::audit=info,mumblers::health=info")
+            .args(["serve", "--renewal-marker", "renewed"])
+            .stdout(fs::File::create(&log).unwrap())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    f.ready().await;
+    let established = f.login("Observer", false).await;
+    let pid = f.child.as_ref().unwrap().id().to_string();
+    let signal = |sig: &str| {
+        assert!(Command::new("kill")
+            .args([sig, &pid])
+            .status()
+            .unwrap()
+            .success())
+    };
+    let wait = async |needle: &str| {
+        tokio::time::timeout(WAIT, async {
+            while !fs::read_to_string(&log).unwrap().contains(needle) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let check_health = async |rotations: u64, failures: u64| {
+        signal("-USR1");
+        let fields = format!("rotations={rotations} failures={failures}");
+        wait(&fields).await;
+        assert!(fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .any(|line| line.contains("local health") && line.contains(&fields)));
+    };
+    check_health(0, 0).await;
+    let mut expired = rcgen::CertificateParams::new(vec!["localhost".into()]);
+    expired.not_before = rcgen::date_time_ymd(2000, 1, 1);
+    expired.not_after = rcgen::date_time_ymd(2001, 1, 1);
+    let expired = rcgen::Certificate::from_params(expired).unwrap();
+    fs::write(f.root.join("key.pem"), expired.serialize_private_key_pem()).unwrap();
+    fs::write(f.root.join("server.pem"), expired.serialize_pem().unwrap()).unwrap();
+    fs::write(f.root.join("renewed"), []).unwrap();
+    wait("reload_tls").await;
+    let previous = f.login("Previous", false).await;
+    let wait_reload = async |n: usize| {
+        tokio::time::timeout(WAIT, async {
+            while fs::read_to_string(&log)
+                .unwrap()
+                .matches("reload_tls")
+                .count()
+                < n
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let next = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    fs::write(f.root.join("key.pem"), next.serialize_private_key_pem()).unwrap();
+    fs::remove_file(f.root.join("server.pem")).unwrap();
+    fs::write(f.root.join("renewed"), []).unwrap();
+    wait_reload(2).await;
+    let retained = f.login("Retained", false).await;
+    let unmatched = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    fs::write(
+        f.root.join("server.pem"),
+        unmatched.serialize_pem().unwrap(),
+    )
+    .unwrap();
+    signal("-HUP");
+    wait_reload(3).await;
+    let _unchanged = f.login("StillValid", false).await;
+    check_health(0, 3).await;
+
+    // The external publisher knows the intended clients' trust root and hostname.
+    use tokio_rustls::rustls::{self, pki_types::UnixTime};
+    let issuer = |name: &str| {
+        let mut params = rcgen::CertificateParams::default();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        rcgen::Certificate::from_params(params).unwrap()
+    };
+    let root = issuer("server root");
+    let intermediate = issuer("intermediate");
+    let anchor = CertificateDer::from(root.serialize_der().unwrap());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(anchor.clone()).unwrap();
+    let verifier = rustls::client::WebPkiServerVerifier::builder(std::sync::Arc::new(roots))
+        .build()
+        .unwrap();
+    let leaf = next.serialize_pem_with_signer(&intermediate).unwrap();
+    let chain = leaf.clone() + &intermediate.serialize_pem_with_signer(&root).unwrap();
+    // A matching leaf/key alone can start, but cannot satisfy this client.
+    let mut incomplete = Fixture::new();
+    incomplete.bootstrap();
+    incomplete.server = anchor.clone();
+    fs::write(incomplete.root.join("server.pem"), &leaf).unwrap();
+    fs::write(
+        incomplete.root.join("key.pem"),
+        next.serialize_private_key_pem(),
+    )
+    .unwrap();
+    incomplete.start().await;
+    assert!(incomplete
+        .client("Missing", &incomplete.guest, false)
+        .connect()
+        .await
+        .is_err());
+    incomplete.terminate();
+
+    let publish = |pem: &str, name: &'static str| {
+        use rustls::{client::danger::ServerCertVerifier, pki_types::pem::PemObject};
+        let certificates = CertificateDer::pem_slice_iter(pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let (server, issuers) = certificates.split_first().unwrap();
+        verifier.verify_server_cert(
+            server,
+            issuers,
+            &name.try_into().unwrap(),
+            &[],
+            UnixTime::now(),
+        )?;
+        fs::write(f.root.join("server.pem"), pem).unwrap();
+        fs::write(f.root.join("renewed"), []).unwrap();
+        Ok::<_, rustls::Error>(())
+    };
+    let stamp = fs::metadata(f.root.join("renewed"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(matches!(
+        publish(&leaf, "localhost"),
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer
+        ))
+    ));
+    assert!(publish(&chain, "wrong.invalid").is_err());
+    assert_eq!(
+        fs::metadata(f.root.join("renewed"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        stamp
+    );
+    publish(&chain, "localhost").unwrap();
+    wait_reload(4).await;
+    check_health(1, 3).await;
+    assert!(f.client("OldPin", &f.guest, false).connect().await.is_err());
+    f.server = anchor;
+    let fresh = f.login("Fresh", false).await;
+    for peer in [&established, &previous, &retained, &fresh] {
+        let mut rx = peer.subscribe_events();
+        peer.query_permissions(0).await.unwrap();
+        wait_for_event(
+            &mut rx,
+            WAIT,
+            |e| matches!(e,MumbleEvent::PermissionQuery(q) if q.channel_id==Some(0)),
+        )
+        .await
+        .unwrap();
+    }
+    f.terminate();
+}
+
+#[tokio::test]
+async fn minimum_handshake() {
+    let mut f = Fixture::new();
+    f.bootstrap();
+    let path = f.root.join("mumblers.toml");
+    let cfg = fs::read_to_string(&path).unwrap();
+    for budget in [2, 256] {
+        fs::write(&path, format!("control_per_second={budget}\n{cfg}")).unwrap();
+        f.start().await;
+        let guest = f.login("Ordinary", false).await;
+        assert!(guest.state().await.is_connected);
+        f.terminate();
+    }
+    assert!(mumblers::server::ServerConfig::from_toml_str("control_per_second=1").is_err());
+}
+
+#[tokio::test]
+async fn audit_is_redacted() {
+    let mut f = Fixture::new();
+    f.bootstrap();
+    let log = f.root.join("audit");
+    f.child = Some(
+        f.command()
+            .env("RUST_LOG", "mumblers::audit=info")
+            .arg("serve")
+            .stdout(fs::File::create(&log).unwrap())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    f.ready().await;
+    let owner = f.login("Owner", false).await;
+    fs::rename(f.root.join("accounts"), f.root.join("paused")).unwrap();
+    assert!(matches!(
+        f.client("Unavailable", &f.guest, false).connect().await,
+        Err(MumbleError::Rejected { code: Some(8), .. })
+    ));
+    fs::rename(f.root.join("paused"), f.root.join("accounts")).unwrap();
+    let guest = f.login("DoNotRecordName", false).await;
+    let mut rx = owner.subscribe_events();
+    owner
+        .send_message(Msg::ServerConfig(mumblers::proto::mumble::ServerConfig {
+            message_length: Some(90),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    wait_for_event(
+        &mut rx,
+        WAIT,
+        |e| matches!(e,MumbleEvent::ServerConfig(m) if m.message_length==Some(90)),
+    )
+    .await
+    .unwrap();
+    let mut denied = guest.subscribe_events();
+    guest
+        .send_message(Msg::UserList(Default::default()))
+        .await
+        .unwrap();
+    wait_for_event(&mut denied, WAIT, |e| {
+        matches!(e, MumbleEvent::PermissionDenied(_))
+    })
+    .await
+    .unwrap();
+    f.terminate();
+    let audit = fs::read_to_string(log).unwrap();
+    for (operation, outcome, count) in [
+        ("authentication", "true", 2),
+        ("tls", "false", 1),
+        ("account_store", "false", 1),
+        ("policy", "true", 1),
+        ("directory", "false", 1),
+    ] {
+        assert_eq!(
+            audit
+                .lines()
+                .filter(|l| l.contains(&format!("\"{operation}\"")) && l.contains(outcome))
+                .count(),
+            count,
+            "audit {operation}"
+        );
+    }
+    for value in ["DoNotRecordName", "Owner", "127.0.0.1", &f.secret, &f.guest] {
+        assert!(!audit.contains(value));
+    }
+}
+
+#[tokio::test]
 async fn directory() {
     use mumblers::proto::mumble::{user_list::User, QueryUsers, UserList};
     let mut f = Fixture::new();
@@ -1116,6 +1786,7 @@ async fn directory() {
     assert_eq!(entry.name.as_deref(), Some("Member"));
     assert_eq!(entry.last_channel, Some(0));
     assert!(entry.last_seen.is_some());
+    let owner_id = owner.state().await.session_id;
     for name in [Some("Renamed"), None] {
         owner
             .send_message(Msg::UserList(UserList {
@@ -1123,14 +1794,52 @@ async fn directory() {
             }))
             .await
             .unwrap();
-        let value = if name.is_some() { id } else { u32::MAX };
-        wait_for_event(&mut other,WAIT,|e|matches!(e,MumbleEvent::UserState(u) if u.session==session && u.user_id==Some(value)&&u.name.as_deref()==name)).await.unwrap();
+        if name.is_none() {
+            for events in [&mut rx, &mut other] {
+                wait_for_event(events,WAIT,|e|matches!(e,MumbleEvent::UserRemove(r) if Some(r.session)==session&&r.actor==owner_id)).await.expect("revocation must disconnect the active member");
+            }
+            assert!(!member.state().await.is_connected);
+            assert!(!owner.state().await.users.contains_key(&session.unwrap()));
+            break;
+        }
+        wait_for_event(&mut other,WAIT,|e|matches!(e,MumbleEvent::UserState(u) if u.session==session && u.user_id==Some(id)&&u.name.as_deref()==name)).await.unwrap();
         let state = member.state().await;
         let user = &state.users[&session.unwrap()];
-        assert_eq!(user.user_id, name.map(|_| id));
+        assert_eq!(user.user_id, Some(id));
         assert_eq!(user.name.as_deref(), Some("Renamed"));
     }
-    f.stop();
+    let previous = session.unwrap();
+    let guest = f.login("Renamed", true).await;
+    let now = guest.state().await;
+    let fresh = now.session_id.unwrap();
+    assert_ne!(fresh, previous);
+    assert_eq!(now.users[&fresh].user_id, None);
+    let mut fresh_events = guest.subscribe_events();
+    owner
+        .send_private_message(previous, "old".into())
+        .await
+        .unwrap();
+    owner
+        .send_private_message(fresh, "new".into())
+        .await
+        .unwrap();
+    assert!(
+        matches!(wait_for_event(&mut fresh_events,WAIT,|e|matches!(e,MumbleEvent::TextMessage(_))).await,Some(MumbleEvent::TextMessage(m)) if m.message=="new")
+    );
+    f.terminate();
+    let path = f.root.join("mumblers.toml");
+    let cfg = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("registered_only=true\n{cfg}")).unwrap();
+    f.start().await;
+    assert!(
+        matches!(f.client("Renamed",&f.guest,true).connect().await,Err(MumbleError::Rejected{reason,..}) if reason=="Registration required; contact the server administrator.")
+    );
+    assert!(
+        matches!(f.client("Owner",&f.guest,false).connect().await,Err(MumbleError::Rejected{reason,..}) if reason=="Authentication refused")
+    );
+    f.login("Owner", false).await;
+    f.terminate();
+    fs::write(&path, cfg).unwrap();
     f.start().await;
     let guest = f.login("Renamed", false).await;
     let state = guest.state().await;
