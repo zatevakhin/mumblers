@@ -138,10 +138,15 @@ async fn full_stack_text_and_udp() {
             MumbleEvent::UserState(user)
                 if user.session == Some(a_session)
                     && user.channel_id == Some(games_channel_id)
+                    && user.recording.is_none()
+                    && user.priority_speaker.is_none()
+                    && user.mute.is_none()
+                    && user.deaf.is_none()
+                    && user.suppress.is_none()
         ))
         .await
         .is_some(),
-        "alice should see her own channel update"
+        "alice should see her move without unrelated moderation changes"
     );
     assert!(
         wait_for_event(&mut b_events, Duration::from_secs(5), |ev| matches!(
@@ -258,4 +263,223 @@ async fn full_stack_text_and_udp() {
         .is_some(),
         "bob should receive private text"
     );
+}
+#[cfg(feature = "config")]
+#[tokio::test]
+async fn token_scope_refresh_and_channel_capacity() {
+    use mumblers::{messages::MumbleMessage as Msg, proto::mumble::UserState};
+    let access_token = format!("{:x}", rand::random::<u128>());
+    let cfg = ServerConfig::from_toml_str(&format!(
+        r#"
+[groups]
+staff=["{access_token}"]
+[[channels]]
+name="Staff"
+max_users=1
+[[permissions]]
+channel="Staff"
+deny=4
+[[permissions]]
+channel="Staff"
+group="staff"
+allow=4
+"#
+    ))
+    .unwrap();
+    let (port, _) = common::start_server_with_config(cfg).await;
+    let a = common::voice_peer(port, "visitor").await;
+    let id = a.state().await.session_id;
+    let mut rx = a.subscribe_events();
+    let wait = Duration::from_secs(2);
+    a.join_channel(1).await.unwrap();
+    wait_for_event(&mut rx,wait,|e|matches!(e,MumbleEvent::PermissionDenied(d) if d.channel_id==Some(1)&&d.permission==Some(4)&&d.session==id)).await.unwrap();
+    assert_eq!(a.state().await.user_channel(id.unwrap()), Some(0));
+    let temporary = || {
+        Msg::UserState(UserState {
+            channel_id: Some(1),
+            temporary_access_tokens: vec![access_token.clone()],
+            ..Default::default()
+        })
+    };
+    a.send_message(temporary()).await.unwrap();
+    wait_for_event(
+        &mut rx,
+        wait,
+        |e| matches!(e,MumbleEvent::UserState(u) if u.channel_id==Some(1)),
+    )
+    .await
+    .unwrap();
+    let b = common::voice_peer(port, "second").await;
+    let mut denied = b.subscribe_events();
+    b.send_message(temporary()).await.unwrap();
+    wait_for_event(&mut denied,wait,|e|matches!(e,MumbleEvent::PermissionDenied(d) if d.r#type==Some(PermissionDenyType::ChannelFull as i32))).await.unwrap();
+    a.join_channel(0).await.unwrap();
+    wait_for_event(
+        &mut rx,
+        wait,
+        |e| matches!(e,MumbleEvent::UserState(u) if u.session==id&&u.channel_id==Some(0)),
+    )
+    .await
+    .unwrap();
+    a.join_channel(1).await.unwrap();
+    wait_for_event(&mut rx, wait, |e| {
+        matches!(e, MumbleEvent::PermissionDenied(_))
+    })
+    .await
+    .unwrap();
+    a.query_permissions(1).await.unwrap();
+    wait_for_event(&mut rx,wait,|e|matches!(e,MumbleEvent::PermissionQuery(q) if q.channel_id==Some(1)&& q.permissions==Some(0xd0a))).await.unwrap();
+    assert_eq!(a.state().await.permissions, Some(0xd0e));
+    for tokens in [vec![access_token], vec![]] {
+        let allowed = !tokens.is_empty();
+        a.replace_tokens(tokens).await.unwrap();
+        wait_for_event(
+            &mut rx,
+            wait,
+            |e| matches!(e,MumbleEvent::PermissionQuery(q) if q.flush==Some(true)),
+        )
+        .await
+        .unwrap();
+        wait_for_event(&mut rx,wait,|e|matches!(e,MumbleEvent::ChannelState(c) if c.channel_id==Some(1)&&c.can_enter==Some(allowed))).await.unwrap();
+        let expected = if allowed { 0xd0e } else { 0xd0a };
+        wait_for_event(&mut rx,wait,|e|matches!(e,MumbleEvent::PermissionQuery(q) if q.channel_id==Some(1)&&q.permissions==Some(expected))).await.unwrap();
+        assert_eq!(a.state().await.channel_permissions[&1], expected);
+        assert_eq!(a.state().await.permissions, Some(0xd0e));
+    }
+}
+#[tokio::test]
+async fn content_policy_boundaries() {
+    use mumblers::messages::MumbleMessage as Msg;
+    let (port, _) = common::start_server().await;
+    let a = common::voice_peer(port, "A").await;
+    let b = common::voice_peer(port, "B").await;
+    let mut rx = b.subscribe_events();
+    let mut denied = a.subscribe_events();
+    let wait = Duration::from_secs(2);
+    let body = "\u{00e9}".repeat(2500);
+    a.send_channel_message(0, body.clone()).await.unwrap();
+    wait_for_event(
+        &mut rx,
+        wait,
+        |e| matches!(e,MumbleEvent::TextMessage(m) if m.message==body),
+    )
+    .await
+    .unwrap();
+    let long = format!("{body}!");
+    assert!(a.send_channel_message(0, long.clone()).await.is_err());
+    let env = Msg::TextMessage(mumblers::proto::mumble::TextMessage {
+        message: long,
+        channel_id: vec![0],
+        ..Default::default()
+    })
+    .encode()
+    .unwrap();
+    a.send_message(Msg::Unknown(env)).await.unwrap();
+    wait_for_event(&mut denied,wait,|e|matches!(e,MumbleEvent::PermissionDenied(d) if d.r#type==Some(PermissionDenyType::TextTooLong as i32))).await.unwrap();
+    assert!(
+        wait_for_event(&mut rx, Duration::from_millis(100), |e| matches!(
+            e,
+            MumbleEvent::TextMessage(_)
+        ))
+        .await
+        .is_none()
+    );
+}
+#[tokio::test]
+async fn policy_and_advice() {
+    use mumblers::proto::mumble::{ServerConfig as Policy, SuggestConfig};
+    let (port, _) = common::start_server_with_config(ServerConfig {
+        max_users: Some(7),
+        max_bandwidth: Some(40000),
+        welcome_text: Some("hello".into()),
+        allow_html: false,
+        recording_allowed: false,
+        suggest_positional: Some(false),
+        suggest_push_to_talk: Some(true),
+        suggest_version_v1: Some(1),
+        suggest_version_v2: Some(2),
+        ..Default::default()
+    })
+    .await;
+    let mut a = MumbleConnection::new(
+        ConnectionConfig::builder("127.0.0.1")
+            .port(port)
+            .username("member")
+            .accept_invalid_certs(true)
+            .build(),
+    );
+    let mut events = a.subscribe_events();
+    a.connect().await.unwrap();
+    wait_for_event(&mut events, Duration::from_secs(1), |e| {
+        matches!(e, MumbleEvent::SuggestConfig(_))
+    })
+    .await
+    .unwrap();
+    let mut s = a.state().await;
+    assert_eq!(
+        s.suggestions,
+        Some(SuggestConfig {
+            positional: Some(false),
+            push_to_talk: Some(true),
+            version_v1: Some(1),
+            version_v2: Some(2)
+        })
+    );
+    assert!(a
+        .send_channel_message(0, "<b>Hello</b>".into())
+        .await
+        .is_err());
+    assert_eq!(
+        s.server_config.as_ref().unwrap(),
+        &Policy {
+            max_bandwidth: Some(40000),
+            max_users: Some(7),
+            message_length: Some(5000),
+            image_message_length: Some(131072),
+            allow_html: Some(false),
+            recording_allowed: Some(false),
+            welcome_text: Some("hello".into())
+        }
+    );
+    s.merge_policy(&Policy {
+        max_bandwidth: Some(0),
+        message_length: Some(0),
+        ..Default::default()
+    });
+    assert_eq!(s.max_bandwidth, Some(0));
+    let policy = s.server_config.unwrap();
+    assert_eq!(policy.message_length, Some(0));
+    assert_eq!(policy.allow_html, Some(false));
+    assert_eq!(policy.max_users, Some(7));
+}
+#[tokio::test]
+async fn inline_object_boundary() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let (port, _) = common::start_server().await;
+    let a = common::voice_peer(port, "A").await;
+    let b = common::voice_peer(port, "B").await;
+    let mut events = b.subscribe_events();
+    for n in [131072, 131073] {
+        let html = format!(
+            "<img src=\"data:image/png;base64,{}\">",
+            STANDARD.encode(vec![1; n])
+        );
+        let result = a.send_channel_message(0, html.clone()).await;
+        assert_eq!(result.is_ok(), n == 131072);
+        if result.is_ok() {
+            wait_for_event(
+                &mut events,
+                Duration::from_secs(2),
+                |e| matches!(e,MumbleEvent::TextMessage(m) if m.message==html),
+            )
+            .await
+            .unwrap();
+        }
+        let blob =
+            mumblers::messages::MumbleMessage::UserState(mumblers::proto::mumble::UserState {
+                texture: Some(vec![0; n]),
+                ..Default::default()
+            });
+        assert_eq!(a.send_message(blob).await.is_ok(), n == 131072);
+    }
 }

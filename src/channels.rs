@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -14,6 +14,10 @@ pub struct Channel {
     pub position: Option<i32>,
     pub max_users: Option<u32>,
     pub links: Vec<u32>,
+    pub temporary: Option<bool>,
+    pub is_enter_restricted: Option<bool>,
+    pub can_enter: Option<bool>,
+    pub description_hash: Option<Vec<u8>>,
 }
 
 impl Channel {
@@ -26,6 +30,10 @@ impl Channel {
             position: None,
             max_users: None,
             links: Vec::new(),
+            temporary: None,
+            is_enter_restricted: None,
+            can_enter: None,
+            description_hash: None,
         }
     }
 
@@ -45,7 +53,20 @@ impl Channel {
         if let Some(max_users) = message.max_users {
             self.max_users = Some(max_users);
         }
-        self.links = message.links.clone();
+        self.temporary = message.temporary.or(self.temporary);
+        self.is_enter_restricted = message.is_enter_restricted.or(self.is_enter_restricted);
+        self.can_enter = message.can_enter.or(self.can_enter);
+        if let Some(hash) = &message.description_hash {
+            self.description_hash = Some(hash.clone());
+        }
+        if !message.links.is_empty() {
+            self.links.clone_from(&message.links);
+        }
+        self.links.extend_from_slice(&message.links_add);
+        self.links
+            .retain(|id| *id != self.channel_id && !message.links_remove.contains(id));
+        self.links.sort_unstable();
+        self.links.dedup();
     }
 
     pub fn get_parent(&self) -> Option<u32> {
@@ -64,7 +85,7 @@ impl Default for Channel {
 }
 
 /// Manages all channels and their hierarchy.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Channels {
     channels: HashMap<u32, Channel>,
 }
@@ -89,18 +110,38 @@ impl Channels {
     }
 
     pub fn remove(&mut self, channel_id: u32) -> Option<Channel> {
-        self.channels.remove(&channel_id)
+        if channel_id == 0 {
+            return None;
+        }
+        let descendants = self
+            .get_descendants(channel_id)
+            .into_iter()
+            .map(|c| c.channel_id)
+            .collect::<HashSet<_>>();
+        let removed = self.channels.remove(&channel_id)?;
+        self.channels.retain(|id, _| !descendants.contains(id));
+        for c in self.channels.values_mut() {
+            c.links
+                .retain(|id| *id != channel_id && !descendants.contains(id));
+        }
+        Some(removed)
     }
 
-    pub fn update(&mut self, message: &ChannelState) {
-        let channel_id = message.channel_id.unwrap_or(0);
-        if let Some(channel) = self.channels.get_mut(&channel_id) {
-            channel.update_from_message(message);
-        } else {
-            let mut channel = Channel::new(channel_id);
-            channel.update_from_message(message);
-            self.insert(channel);
+    pub fn update(&mut self, message: &ChannelState) -> bool {
+        let Some(id) = message.channel_id else {
+            return false;
+        };
+        if let Some(parent) = message.parent {
+            if id == 0
+                || self.get(parent).is_none()
+                || self.get_tree(parent).iter().any(|c| c.channel_id == id)
+            {
+                return false;
+            }
         }
+        let c = self.channels.entry(id).or_insert_with(|| Channel::new(id));
+        c.update_from_message(message);
+        true
     }
 
     pub fn get_childs(&self, channel_id: u32) -> Vec<&Channel> {
@@ -111,15 +152,34 @@ impl Channels {
     }
 
     pub fn find_by_name(&self, name: &str) -> Option<&Channel> {
-        self.channels
+        if name == "/" {
+            return self.get(0);
+        }
+        if name.contains('/') {
+            return self.find_by_tree(
+                name.strip_prefix('/')
+                    .unwrap_or(name)
+                    .split('/')
+                    .map(str::to_owned)
+                    .collect(),
+            );
+        }
+        let mut matches = self
+            .channels
             .values()
-            .find(|c| c.name.as_deref() == Some(name))
+            .filter(|c| c.name.as_deref() == Some(name));
+        let found = matches.next()?;
+        matches.next().is_none().then_some(found)
     }
 
     pub fn get_descendants(&self, channel_id: u32) -> Vec<&Channel> {
         let mut descendants = Vec::new();
         let mut to_visit = self.get_childs(channel_id);
+        let mut seen = HashSet::from([channel_id]);
         while let Some(channel) = to_visit.pop() {
+            if !seen.insert(channel.channel_id) {
+                continue;
+            }
             descendants.push(channel);
             to_visit.extend(self.get_childs(channel.channel_id));
         }
@@ -130,6 +190,9 @@ impl Channels {
         let mut tree = Vec::new();
         let mut current_id = channel_id;
         while let Some(channel) = self.get(current_id) {
+            if tree.len() >= self.channels.len() {
+                return Vec::new();
+            }
             tree.push(channel);
             if let Some(parent) = channel.parent {
                 current_id = parent;
@@ -144,11 +207,14 @@ impl Channels {
     pub fn find_by_tree(&self, path: Vec<String>) -> Option<&Channel> {
         let mut current = self.get(0)?; // Start from root
         for name in path {
-            let found = self
+            let mut found = self
                 .get_childs(current.channel_id)
                 .into_iter()
-                .find(|c| c.name.as_deref() == Some(&name));
-            current = found?;
+                .filter(|c| c.name.as_deref() == Some(&name));
+            current = found.next()?;
+            if found.next().is_some() {
+                return None;
+            }
         }
         Some(current)
     }

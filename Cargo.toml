@@ -13,6 +13,7 @@ config = ["serde", "toml"]
 server-bin = ["rcgen", "config"]
 
 [dependencies]
+base64 = "0.22"
 bytes = "1"
 prost = "0.14"
 prost-types = "0.14"

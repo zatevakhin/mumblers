@@ -232,6 +232,11 @@ impl UdpTunnel {
             .map_err(|_| std::io::ErrorKind::BrokenPipe.into())
     }
 
+    pub async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+
     pub async fn sending_nonce(&self) -> std::io::Result<[u8; 16]> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.cmd_tx

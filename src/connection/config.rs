@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::{fmt, sync::Arc, time::Duration};
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 /// Identifies the type of client connecting to the server.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -27,7 +28,7 @@ impl TryFrom<i32> for ClientType {
 }
 
 /// User-provided parameters that describe how to reach a Mumble server.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionConfig {
     /// Hostname or IP address of the server.
     pub host: String,
@@ -35,7 +36,11 @@ pub struct ConnectionConfig {
     pub port: u16,
     /// Optional TLS server name override.
     pub tls_server_name: Option<String>,
-    /// Duration to wait for the initial TCP connection attempt.
+    /// Explicit replacement for native trust. None uses the platform defaults.
+    pub trust_roots: Option<Vec<CertificateDer<'static>>>,
+    /// Leaf-first client certificate chain and its signing key, if configured.
+    pub client_identity: Option<(Vec<CertificateDer<'static>>, Arc<PrivateKeyDer<'static>>)>,
+    /// Single budget for resolving, connecting, TLS, login and ServerSync.
     pub connect_timeout: Duration,
     /// Authenticated control probe cadence (default ten seconds).
     pub ping_interval: Duration,
@@ -59,6 +64,18 @@ pub struct ConnectionConfig {
     pub reconnect_interval: Duration,
     /// Maximum number of reconnection attempts (None = unlimited).
     pub max_reconnect_attempts: Option<u32>,
+}
+
+impl fmt::Debug for ConnectionConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionConfig")
+            .field("port", &self.port)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("custom_trust", &self.trust_roots.is_some())
+            .field("client_identity", &self.client_identity.is_some())
+            .field("accept_invalid_certs", &self.accept_invalid_certs)
+            .finish_non_exhaustive()
+    }
 }
 
 fn normalize_host_and_port(raw: &str) -> (String, Option<u16>) {
@@ -104,6 +121,8 @@ impl ConnectionConfig {
             host,
             port: port_override.unwrap_or(64738),
             tls_server_name: None,
+            trust_roots: None,
+            client_identity: None,
             connect_timeout: Duration::from_secs(10),
             ping_interval: Duration::from_secs(10),
             pong_timeout: Duration::from_secs(60),
@@ -152,7 +171,24 @@ impl ConnectionConfigBuilder {
         self
     }
 
-    /// Configure the duration to wait for the TCP handshake.
+    /// Use only these DER roots, retaining certificate and name verification.
+    /// An empty list or malformed root is a configuration error at connect time.
+    pub fn trust_roots(mut self, roots: Vec<CertificateDer<'static>>) -> Self {
+        self.config.trust_roots = Some(roots);
+        self
+    }
+
+    /// Offer a leaf-first DER chain and its key if the verified peer requests it.
+    pub fn client_identity(
+        mut self,
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Self {
+        self.config.client_identity = Some((chain, Arc::new(key)));
+        self
+    }
+
+    /// Configure one deadline through ServerSync, not a per-message timeout.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.config.connect_timeout = timeout;
         self

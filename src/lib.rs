@@ -43,7 +43,8 @@ pub use audio::{
 pub use audio::{AudioHeader, VoicePacket};
 pub use channels::{Channel, Channels, SharedChannels};
 pub use connection::{
-    ClientType, ConnectionConfig, ConnectionConfigBuilder, MumbleConnection, MumbleEvent,
+    ClientType, ConnectionConfig, ConnectionConfigBuilder, JoinOutcome, MumbleConnection,
+    MumbleEvent, PendingJoin,
 };
 pub use crypto::ocb2::{
     CryptStateOcb2, DecryptError as OcbDecryptError, EncryptError as OcbEncryptError,

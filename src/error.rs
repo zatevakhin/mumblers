@@ -17,8 +17,12 @@ pub enum MumbleError {
     #[error("protocol error: {0}")]
     Protocol(String),
     /// Server rejected the authentication attempt.
-    #[error("server rejected connection: {0}")]
-    Rejected(String),
+    #[error("server rejected connection (type {code:?}): {reason}")]
+    Rejected {
+        /// Raw Reject type, including codes not known to the local schema.
+        code: Option<i32>,
+        reason: String,
+    },
     /// Operation timed out waiting for a server response.
     #[error("operation timed out: {0}")]
     Timeout(String),

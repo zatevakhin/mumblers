@@ -8,9 +8,7 @@ use tokio::sync::mpsc;
 use tokio_rustls::rustls::ServerConfig as TlsServerConfig;
 use tokio_rustls::TlsAcceptor;
 
-use super::state::{
-    ChannelError, ChannelInfo, ServerState, UdpCryptUpdate, UserInfo, VoiceMetrics,
-};
+use super::state::{ChannelError, ChannelInfo, ServerState, UdpCryptUpdate, VoiceMetrics};
 use crate::messages::{read_envelope, write_message, MumbleMessage, PROTOCOL_VERSION};
 use crate::proto::mumble::permission_denied::DenyType as PermissionDenyType;
 use crate::proto::mumble::reject::RejectType;
@@ -39,57 +37,99 @@ impl std::fmt::Display for HandshakeRejected {
 
 impl std::error::Error for HandshakeRejected {}
 
-pub async fn handle_connection(
+pub(super) async fn handle_connection(
     sock: TcpStream,
     peer: SocketAddr,
     tls_cfg: Arc<TlsServerConfig>,
     _state: ServerState,
+    permit: super::Permit,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let acceptor = TlsAcceptor::from(tls_cfg);
-    let mut tls = acceptor.accept(sock).await?;
-    tracing::info!(%peer, "tls accepted");
+    let handshake = async {
+        let acceptor = TlsAcceptor::from(tls_cfg);
+        let mut tls = acceptor.accept(sock).await?;
+        tracing::info!(%peer, "tls accepted");
 
-    let version = crate::messages::local_version();
-    let mut modern = false;
-    write_message(&mut tls, &MumbleMessage::Version(version)).await?;
+        let version = crate::messages::local_version();
+        let mut modern = false;
+        write_message(&mut tls, &MumbleMessage::Version(version)).await?;
 
-    let session = loop {
-        let env = read_envelope(&mut tls).await?;
-        let parsed = MumbleMessage::try_from(env);
-        if let Ok(ref msg) = parsed {
-            tracing::debug!(%peer, kind = message_name(msg), "server: handshake message received");
-        }
-        match parsed {
-            Ok(MumbleMessage::Version(v)) => {
-                modern = crate::messages::modern(&v);
-                if !modern {
-                    send_reject(&mut tls, RejectType::WrongVersion, "Mumble 1.5+ required").await?;
-                    return Ok(());
+        let session = loop {
+            let env = read_envelope(&mut tls).await?;
+            let parsed = MumbleMessage::try_from(env);
+            if let Ok(ref msg) = parsed {
+                tracing::debug!(%peer, kind = message_name(msg), "server: handshake message received");
+            }
+            match parsed {
+                Ok(MumbleMessage::Version(v)) => {
+                    modern = crate::messages::modern(&v);
+                    if !modern {
+                        send_reject(&mut tls, RejectType::WrongVersion, "Mumble 1.5+ required")
+                            .await?;
+                        return Ok(None);
+                    }
+                }
+                Ok(MumbleMessage::Authenticate(auth)) => {
+                    if !modern || !auth.opus.unwrap_or(false) || !_state.cfg.enable_opus {
+                        send_reject(&mut tls, RejectType::WrongVersion, "modern Opus required")
+                            .await?;
+                        return Ok(None);
+                    }
+                    match handle_authenticated(&mut tls, _state.clone(), auth).await {
+                        Ok(session) => break session,
+                        Err(err) => match err.downcast::<HandshakeRejected>() {
+                            Ok(_) => return Ok(None),
+                            Err(e) => return Err(e),
+                        },
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::debug!(%peer, error=?err, "server: failed to decode handshake message");
+                    continue;
                 }
             }
-            Ok(MumbleMessage::Authenticate(auth)) => {
-                if !modern || !auth.opus.unwrap_or(false) || !_state.cfg.enable_opus {
-                    send_reject(&mut tls, RejectType::WrongVersion, "modern Opus required").await?;
-                    return Ok(());
-                }
-                match handle_authenticated(&mut tls, _state.clone(), auth).await {
-                    Ok(session) => break session,
-                    Err(err) => match err.downcast::<HandshakeRejected>() {
-                        Ok(_) => return Ok(()),
-                        Err(e) => return Err(e),
-                    },
-                }
-            }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::debug!(%peer, error=?err, "server: failed to decode handshake message");
-                continue;
-            }
-        }
+        };
+
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some((tls, session)))
     };
+    let admitted = tokio::time::timeout_at(permit.deadline, handshake).await??;
+    drop(permit);
+    let Some((tls, (session, roster))) = admitted else {
+        return Ok(());
+    };
+    if let Some(newcomer) = _state.user_info(session).await {
+        _state
+            .broadcast_except(session, MumbleMessage::UserState(newcomer.to_user_state()))
+            .await;
+    }
+    let (reader, writer) = tokio::io::split(tls);
+    let (tx, rx) = mpsc::channel(CONN_QUEUE_CAPACITY);
+    _state.register_conn(session, tx.clone()).await;
+    drop(roster);
+    let output = write_session(writer, rx, session);
+    tokio::pin!(output);
+    // Both halves belong to this session future. No detached writer can
+    // outlive cancellation or keep the server state and UDP socket alive.
+    tokio::select! {
+        result=read_session(reader,tx,&_state,session)=>{
+            let _=tokio::time::timeout(Duration::from_secs(1),output).await;
+            result
+        }
+        _=&mut output=>{
+            let _roster=_state.roster.lock().await;
+            _state.remove_user(session).await;
+            _state.broadcast_except(session,MumbleMessage::UserRemove(UserRemove{session,..Default::default()})).await;
+            Ok(())
+        }
+    }
+}
 
-    let (mut reader, writer_tx, writer_task) =
-        spawn_writer_task(tls, _state.clone(), session).await;
+async fn read_session(
+    mut reader: tokio::io::ReadHalf<tokio_rustls::server::TlsStream<TcpStream>>,
+    writer_tx: mpsc::Sender<MumbleMessage>,
+    _state: &ServerState,
+    session: u32,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut send_failure: Option<Box<dyn std::error::Error + Send + Sync>> = None;
     let idle_timeout = Duration::from_secs(u64::from(_state.cfg.idle_timeout_secs));
     let mut received = 0u32;
@@ -103,6 +143,7 @@ pub async fn handle_connection(
                     error = ?err,
                     "server: read_envelope failed, closing connection"
                 );
+                let _roster = _state.roster.lock().await;
                 let remove = UserRemove {
                     session,
                     ..Default::default()
@@ -111,11 +152,12 @@ pub async fn handle_connection(
                     .broadcast_except(session, MumbleMessage::UserRemove(remove))
                     .await;
                 _state.remove_user(session).await;
-                drop(writer_task);
+
                 return Err(Box::new(err));
             }
             Err(_) => {
                 tracing::warn!(session, "server: client idle timeout, disconnecting");
+                let _roster = _state.roster.lock().await;
                 let remove = UserRemove {
                     session,
                     reason: Some("Idle timeout".to_string()),
@@ -126,7 +168,7 @@ pub async fn handle_connection(
                     .await;
                 let _ = writer_tx.send(MumbleMessage::UserRemove(remove)).await;
                 _state.remove_user(session).await;
-                drop(writer_task);
+
                 return Ok(());
             }
         };
@@ -210,6 +252,46 @@ pub async fn handle_connection(
                     }
                 }
             }
+            Ok(MumbleMessage::Authenticate(auth)) => {
+                let groups = _state.replace_tokens(session, &auth.tokens).await;
+                _state
+                    .send_to(
+                        session,
+                        MumbleMessage::PermissionQuery(crate::proto::mumble::PermissionQuery {
+                            flush: Some(true),
+                            ..Default::default()
+                        }),
+                    )
+                    .await;
+                for info in _state.channels_snapshot().await {
+                    let chan = make_channel_state(
+                        &info,
+                        _state.rights(info.id, Some(&groups)).await,
+                        _state.rights(info.id, None).await,
+                    );
+                    _state
+                        .send_to(session, MumbleMessage::ChannelState(chan))
+                        .await;
+                }
+            }
+            Ok(MumbleMessage::PermissionQuery(query)) => {
+                if let Some(id) = query.channel_id {
+                    if let Some(mask) = _state.permissions(session, id).await {
+                        _state
+                            .send_to(
+                                session,
+                                MumbleMessage::PermissionQuery(
+                                    crate::proto::mumble::PermissionQuery {
+                                        channel_id: Some(id),
+                                        permissions: Some(mask),
+                                        flush: None,
+                                    },
+                                ),
+                            )
+                            .await;
+                    }
+                }
+            }
             Ok(MumbleMessage::UserState(incoming)) => {
                 tracing::debug!(
                     session,
@@ -218,10 +300,60 @@ pub async fn handle_connection(
                     "server: UserState command received"
                 );
                 let target_session = incoming.session.unwrap_or(session);
-                if target_session != session {
+                let _roster = _state.roster.lock().await;
+                let Some(subject) = _state.user_info(target_session).await else {
+                    continue;
+                };
+                let rights = _state
+                    .permissions(session, subject.channel_id)
+                    .await
+                    .unwrap_or_default();
+                let remote = target_session != session;
+                let admin = incoming.mute.is_some()
+                    || incoming.deaf.is_some()
+                    || incoming.suppress.is_some()
+                    || incoming.priority_speaker.is_some();
+                let personal = incoming.self_mute.is_some()
+                    || incoming.self_deaf.is_some()
+                    || incoming.plugin_context.is_some()
+                    || incoming.plugin_identity.is_some()
+                    || incoming.comment.is_some()
+                    || incoming.texture.is_some()
+                    || incoming.recording.is_some()
+                    || !incoming.listening_channel_add.is_empty()
+                    || !incoming.listening_channel_remove.is_empty();
+                let protected = incoming.name.is_some()
+                    || incoming.user_id.is_some()
+                    || incoming.hash.is_some()
+                    || incoming.comment_hash.is_some()
+                    || incoming.texture_hash.is_some();
+                let move_denied = if let Some(dest) = incoming.channel_id {
+                    remote
+                        && (rights & super::MOVE == 0
+                            || _state.permissions(session, dest).await.unwrap_or(0) & super::MOVE
+                                == 0)
+                } else {
+                    false
+                };
+                if _state.cfg.policy().check_user(&incoming).is_err()
+                    || protected
+                    || (admin && rights & super::MODERATE == 0)
+                    || move_denied
+                    || (remote
+                        && (personal
+                            || !incoming.temporary_access_tokens.is_empty()
+                            || (!admin && incoming.channel_id.is_none())))
+                    || (incoming.recording == Some(true) && !_state.cfg.recording_allowed)
+                {
                     let pd = PermissionDenied {
                         r#type: Some(PermissionDenyType::Permission as i32),
-                        reason: Some("Cannot modify other users".to_string()),
+                        reason: Some("User state change not permitted".to_string()),
+                        channel_id: Some(subject.channel_id),
+                        permission: if move_denied {
+                            Some(super::MOVE)
+                        } else {
+                            admin.then_some(super::MODERATE)
+                        },
                         session: Some(session),
                         ..Default::default()
                     };
@@ -239,10 +371,41 @@ pub async fn handle_connection(
                     continue;
                 }
 
+                let mut invalid_listener = false;
+                for &room in &incoming.listening_channel_add {
+                    if _state.permissions(session, room).await.unwrap_or_default() & super::LISTEN
+                        == 0
+                    {
+                        _state
+                            .send_to(
+                                session,
+                                MumbleMessage::PermissionDenied(PermissionDenied {
+                                    session: Some(session),
+                                    channel_id: Some(room),
+                                    permission: Some(super::LISTEN),
+                                    r#type: Some(PermissionDenyType::Permission as i32),
+                                    ..Default::default()
+                                }),
+                            )
+                            .await;
+                        invalid_listener = true;
+                        break;
+                    }
+                }
+                if invalid_listener {
+                    continue;
+                }
                 // Handle channel move if requested
                 let mut channel_denied = false;
                 if let Some(dest_channel) = incoming.channel_id {
-                    match _state.move_user_to_channel(session, dest_channel).await {
+                    match _state
+                        .move_with_tokens(
+                            target_session,
+                            dest_channel,
+                            &incoming.temporary_access_tokens,
+                        )
+                        .await
+                    {
                         Ok(info) => {
                             tracing::info!(
                                 session,
@@ -273,6 +436,8 @@ pub async fn handle_connection(
                             let pd = PermissionDenied {
                                 session: Some(session),
                                 channel_id: Some(dest_channel),
+                                permission: (deny_type == PermissionDenyType::Permission)
+                                    .then_some(super::ENTER),
                                 r#type: Some(deny_type as i32),
                                 reason: Some(reason),
                                 ..Default::default()
@@ -294,15 +459,42 @@ pub async fn handle_connection(
                     }
                 }
 
-                // Apply state field updates (self_mute, self_deaf, etc.)
-                // and broadcast to all clients, even if channel move was denied.
+                // A denied move rejects the entire delta.
                 if !channel_denied {
-                    if let Some(updated) = _state.update_user_state(session, &incoming).await {
-                        let mut update = updated.to_user_state();
+                    if let Some(updated) = _state.update_user_state(target_session, &incoming).await
+                    {
+                        // Stock clients announce moderation fields by presence, even false.
+                        // A plain move is a delta, not another roster snapshot.
+                        let mut update = if incoming.channel_id.is_some() && !admin && !personal {
+                            crate::proto::mumble::UserState {
+                                session: Some(target_session),
+                                channel_id: Some(updated.channel_id),
+                                ..Default::default()
+                            }
+                        } else {
+                            updated.to_user_state()
+                        };
                         update.actor = Some(session);
+                        update.listening_channel_add = incoming.listening_channel_add;
+                        update.listening_channel_remove = incoming.listening_channel_remove;
                         let msg = MumbleMessage::UserState(update);
                         _state.send_to(session, msg.clone()).await;
                         _state.broadcast_except(session, msg).await;
+                        if subject.recording != updated.recording {
+                            let action = if updated.recording {
+                                "started"
+                            } else {
+                                "stopped"
+                            };
+                            let notice = MumbleMessage::TextMessage(TextMessage {
+                                message: format!(
+                                    "{} {action} recording",
+                                    subject.name.as_deref().unwrap_or("User")
+                                ),
+                                ..Default::default()
+                            });
+                            _state.broadcast_except(0, notice).await;
+                        }
                         tracing::info!(
                             session,
                             self_mute = ?incoming.self_mute,
@@ -313,128 +505,26 @@ pub async fn handle_connection(
                 }
             }
             Ok(MumbleMessage::TextMessage(tm)) => {
-                tracing::info!(
-                    session,
-                    msg = %tm.message,
-                    chans = ?tm.channel_id,
-                    targets = ?tm.session,
-                    "server: TextMessage received"
-                );
-
-                let mut delivered = false;
-                let mut denial: Option<PermissionDenied> = None;
-                if !tm.session.is_empty() {
-                    for &target in tm.session.iter() {
-                        if target == session {
-                            continue;
-                        }
-                        let out = TextMessage {
-                            actor: Some(session),
-                            message: tm.message.clone(),
-                            session: vec![target],
-                            ..Default::default()
-                        };
-                        let ok = _state
-                            .send_to(target, MumbleMessage::TextMessage(out.clone()))
-                            .await;
-                        tracing::info!(session, target, delivered = ok, "server: private text");
-                        delivered = delivered || ok;
-                    }
-                } else {
-                    let current = _state.user_info(session).await;
-                    let target_channel = tm
-                        .channel_id
-                        .first()
-                        .copied()
-                        .or_else(|| current.as_ref().map(|u| u.channel_id));
-                    match (current, target_channel) {
-                        (_, None) => {
-                            denial = Some(PermissionDenied {
-                                r#type: Some(PermissionDenyType::Text as i32),
-                                reason: Some("Missing target channel".to_string()),
-                                session: Some(session),
-                                ..Default::default()
-                            });
-                        }
-                        (Some(user), Some(chan_id)) => {
-                            if user.channel_id != chan_id {
-                                denial = Some(PermissionDenied {
-                                    r#type: Some(PermissionDenyType::Permission as i32),
-                                    reason: Some(
-                                        "Cannot broadcast to a channel you are not in".to_string(),
-                                    ),
-                                    session: Some(session),
-                                    channel_id: Some(chan_id),
-                                    ..Default::default()
-                                });
-                            } else if _state.channel_info(chan_id).await.is_none() {
-                                denial = Some(PermissionDenied {
-                                    r#type: Some(PermissionDenyType::Permission as i32),
-                                    reason: Some("Unknown channel".to_string()),
-                                    session: Some(session),
-                                    channel_id: Some(chan_id),
-                                    ..Default::default()
-                                });
-                            } else {
-                                let out = TextMessage {
-                                    actor: Some(session),
-                                    message: tm.message.clone(),
-                                    channel_id: vec![chan_id],
-                                    ..Default::default()
-                                };
-                                let sent = _state
-                                    .broadcast_channel(
-                                        chan_id,
-                                        Some(session),
-                                        MumbleMessage::TextMessage(out),
-                                    )
-                                    .await;
-                                tracing::info!(
-                                    session,
-                                    sent,
-                                    channel = chan_id,
-                                    "server: channel text broadcasted"
-                                );
-                                delivered = sent > 0;
-                            }
-                        }
-                        (None, Some(_)) => {
-                            denial = Some(PermissionDenied {
-                                r#type: Some(PermissionDenyType::Permission as i32),
-                                reason: Some("Unknown session".to_string()),
-                                session: Some(session),
-                                ..Default::default()
-                            });
-                        }
-                    }
-                }
-
-                let denial_message = if let Some(pd) = denial {
-                    Some(MumbleMessage::PermissionDenied(pd))
-                } else if !delivered {
-                    Some(MumbleMessage::PermissionDenied(PermissionDenied {
-                        r#type: Some(PermissionDenyType::Text as i32),
-                        reason: Some("Invalid text target".to_string()),
-                        session: Some(session),
-                        ..Default::default()
-                    }))
-                } else {
-                    None
-                };
-
-                if let Some(msg) = denial_message {
-                    if let Err(err) = writer_tx.send(msg).await {
-                        tracing::warn!(
+                if let Err(reason) = _state.cfg.policy().check_text(&tm.message) {
+                    let code = if reason == "text too long" {
+                        PermissionDenyType::TextTooLong
+                    } else {
+                        PermissionDenyType::Text
+                    };
+                    _state
+                        .send_to(
                             session,
-                            error = ?err,
-                            "server: failed to queue text denial"
-                        );
-                        send_failure = Some(Box::new(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            err.to_string(),
-                        )));
-                    }
+                            MumbleMessage::PermissionDenied(PermissionDenied {
+                                session: Some(session),
+                                reason: Some(reason.into()),
+                                r#type: Some(code as i32),
+                                ..Default::default()
+                            }),
+                        )
+                        .await;
+                    continue;
                 }
+                _state.text(session, tm).await;
             }
             Ok(MumbleMessage::UdpTunnel(tunnel)) => {
                 if let Err(err) = handle_tunnel_datagram(_state.clone(), session, &tunnel).await {
@@ -471,6 +561,7 @@ pub async fn handle_connection(
     }
 
     if let Some(err) = send_failure {
+        let _roster = _state.roster.lock().await;
         let remove = UserRemove {
             session,
             ..Default::default()
@@ -479,11 +570,10 @@ pub async fn handle_connection(
             .broadcast_except(session, MumbleMessage::UserRemove(remove))
             .await;
         _state.remove_user(session).await;
-        drop(writer_task);
+
         return Err(err);
     }
 
-    drop(writer_task);
     Ok(())
 }
 
@@ -491,43 +581,31 @@ async fn handle_authenticated(
     tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
     state: ServerState,
     auth: Authenticate,
-) -> Result<super::state::SessionId, Box<dyn std::error::Error + Send + Sync>> {
-    let allow_anonymous = state.cfg.allow_anonymous.unwrap_or(true);
-    let mut requested_name = auth.username.clone().unwrap_or_default();
-    requested_name = requested_name.trim().to_string();
-    if requested_name.is_empty() && !allow_anonymous {
-        send_reject(tls, RejectType::InvalidUsername, "Username required").await?;
+) -> Result<
+    (super::state::SessionId, tokio::sync::OwnedMutexGuard<()>),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    if state.cfg.password.is_some() && state.cfg.password.as_deref() != auth.password.as_deref() {
+        send_reject(tls, RejectType::WrongServerPw, "Invalid server password").await?;
         return Err(Box::new(HandshakeRejected));
     }
-    if !requested_name.is_empty() && state.username_in_use(&requested_name).await {
-        send_reject(tls, RejectType::UsernameInUse, "Username already in use").await?;
-        return Err(Box::new(HandshakeRejected));
-    }
-
-    if let Some(ref server_pw) = state.cfg.password {
-        let client_pw = auth.password.as_deref().unwrap_or("");
-        if client_pw != server_pw {
-            send_reject(tls, RejectType::WrongServerPw, "Invalid server password").await?;
+    let admission = match state
+        .reserve(auth.username.as_deref().unwrap_or_default(), &auth.tokens)
+        .await
+    {
+        Ok(admission) => admission,
+        Err((code, reason)) => {
+            send_reject(tls, code, reason).await?;
             return Err(Box::new(HandshakeRejected));
         }
-    }
-
-    if let Some(max) = state.cfg.max_users {
-        if state.user_count().await >= max as usize {
-            send_reject(tls, RejectType::ServerFull, "Server is full").await?;
-            return Err(Box::new(HandshakeRejected));
-        }
-    }
-
-    let session = state.alloc_session().await;
-    if requested_name.is_empty() {
-        requested_name = format!("Guest{}", session);
-    }
-
-    state
-        .set_peer(session, tls.get_ref().0.peer_addr()?.ip())
-        .await;
-    let cs = create_and_store_crypt(session, &state).await;
+    };
+    let session = admission.user.session;
+    let peer = tls.get_ref().0.peer_addr()?.ip();
+    let cs = super::state::UdpCrypt {
+        key: rand_nonce(),
+        server_nonce: rand_nonce(),
+        client_nonce: rand_nonce(),
+    };
     let crypt = CryptSetup {
         key: Some(cs.key.to_vec()),
         server_nonce: Some(cs.server_nonce.to_vec()),
@@ -535,16 +613,42 @@ async fn handle_authenticated(
     };
     write_message(tls, &MumbleMessage::CryptSetup(crypt)).await?;
 
-    let default_channel = state.default_channel_id().await;
     for info in state.channels_snapshot().await {
-        let chan = make_channel_state(&info);
+        let chan = make_channel_state(
+            &info,
+            state.rights(info.id, Some(&admission.groups)).await,
+            state.rights(info.id, None).await,
+        );
         write_message(tls, &MumbleMessage::ChannelState(chan)).await?;
     }
 
-    let mut new_user = UserInfo::new(session, default_channel);
-    new_user.name = Some(requested_name.clone());
+    for [a, b] in &state.cfg.links {
+        let (Some(a), Some(b)) = (
+            state.channel_id_by_name(a).await,
+            state.channel_id_by_name(b).await,
+        ) else {
+            return Err("unknown link endpoint".into());
+        };
+        for (from, to) in [(a, b), (b, a)] {
+            write_message(
+                tls,
+                &MumbleMessage::ChannelState(ChannelState {
+                    channel_id: Some(from),
+                    links_add: vec![to],
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        }
+    }
 
-    let self_state = new_user.to_user_state();
+    // Serialize the roster cut through writer registration. Initial TLS and
+    // channel transfer are outside the cut; startup still has one deadline.
+    let roster = state.roster.clone().lock_owned().await;
+    for user in state.list_users().await {
+        write_message(tls, &MumbleMessage::UserState(user.to_user_state())).await?;
+    }
+    let self_state = admission.user.to_user_state();
     write_message(tls, &MumbleMessage::UserState(self_state)).await?;
 
     let codec = CodecVersion {
@@ -559,38 +663,23 @@ async fn handle_authenticated(
         session: Some(session),
         welcome_text: state.cfg.welcome_text.clone(),
         max_bandwidth: state.cfg.max_bandwidth,
-        permissions: Some(0xffff_ffffu64),
+        permissions: Some(u64::from(state.rights(0, Some(&admission.groups)).await)),
     };
     write_message(tls, &MumbleMessage::ServerSync(sync)).await?;
 
-    let server_config = crate::proto::mumble::ServerConfig {
-        max_bandwidth: state.cfg.max_bandwidth,
-        welcome_text: state.cfg.welcome_text.clone(),
-        allow_html: Some(true),
-        message_length: Some(5000),
-        image_message_length: Some(131072),
-        max_users: state.cfg.max_users,
-        recording_allowed: Some(true),
+    write_message(tls, &MumbleMessage::ServerConfig(state.cfg.policy())).await?;
+    let advice = crate::proto::mumble::SuggestConfig {
+        version_v1: state.cfg.suggest_version_v1,
+        version_v2: state.cfg.suggest_version_v2,
+        positional: state.cfg.suggest_positional,
+        push_to_talk: state.cfg.suggest_push_to_talk,
     };
-    write_message(tls, &MumbleMessage::ServerConfig(server_config)).await?;
-
-    let existing_users = state.list_users().await;
-    state.add_user(new_user.clone()).await;
-
-    for u in existing_users {
-        if u.session == session {
-            continue;
-        }
-        let ustate = u.to_user_state();
-        write_message(tls, &MumbleMessage::UserState(ustate)).await?;
+    if advice != Default::default() {
+        write_message(tls, &MumbleMessage::SuggestConfig(advice)).await?;
     }
 
-    let newcomer = new_user.to_user_state();
-    let _ = state
-        .broadcast_except(session, MumbleMessage::UserState(newcomer))
-        .await;
-
-    Ok(session)
+    state.admit(admission, peer, cs).await;
+    Ok((session, roster))
 }
 
 async fn send_reject(
@@ -606,7 +695,7 @@ async fn send_reject(
     Ok(())
 }
 
-fn make_channel_state(info: &ChannelInfo) -> ChannelState {
+fn make_channel_state(info: &ChannelInfo, mask: u32, base: u32) -> ChannelState {
     ChannelState {
         channel_id: Some(info.id),
         parent: info.parent,
@@ -614,68 +703,56 @@ fn make_channel_state(info: &ChannelInfo) -> ChannelState {
         description: info.description.clone(),
         position: info.position,
         max_users: info.max_users,
-        is_enter_restricted: Some(info.no_enter),
-        can_enter: Some(!info.no_enter),
+        is_enter_restricted: Some(base & super::ENTER == 0 || mask & super::ENTER == 0),
+        can_enter: Some(mask & super::ENTER != 0),
         ..Default::default()
     }
 }
 
-async fn spawn_writer_task(
-    tls: tokio_rustls::server::TlsStream<TcpStream>,
-    state: ServerState,
-    session: super::state::SessionId,
-) -> (
-    tokio::io::ReadHalf<tokio_rustls::server::TlsStream<TcpStream>>,
-    mpsc::Sender<MumbleMessage>,
-    tokio::task::JoinHandle<()>,
+async fn write_session(
+    mut writer: tokio::io::WriteHalf<tokio_rustls::server::TlsStream<TcpStream>>,
+    mut rx: mpsc::Receiver<MumbleMessage>,
+    session: u32,
 ) {
-    use tokio::io::split;
-    let (reader, mut writer) = split(tls);
-    let (tx, mut rx) = mpsc::channel::<MumbleMessage>(CONN_QUEUE_CAPACITY);
-    state.register_conn(session, tx.clone()).await;
-    let reg_state = state.clone();
-    let task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            match &msg {
-                MumbleMessage::UserState(us) => {
-                    tracing::debug!(
-                        session,
-                        target_session = ?us.session,
-                        channel = ?us.channel_id,
-                        actor = ?us.actor,
-                        "server: sending user state"
-                    );
-                }
-                MumbleMessage::TextMessage(_) => {
-                    tracing::debug!(session, kind=%message_name(&msg), "server: sending message");
-                }
-                _ => {
-                    tracing::debug!(session, kind=%message_name(&msg), "server: sending message");
-                }
-            }
-            if let Err(err) = write_message(&mut writer, &msg).await {
-                tracing::warn!(
+    while let Some(msg) = rx.recv().await {
+        match &msg {
+            MumbleMessage::UserState(us) => {
+                tracing::debug!(
                     session,
-                    error=?err,
-                    kind=%message_name(&msg),
-                    "server: write failed"
+                    target_session = ?us.session,
+                    channel = ?us.channel_id,
+                    actor = ?us.actor,
+                    "server: sending user state"
                 );
-                break;
             }
-            if let Err(err) = writer.flush().await {
-                tracing::warn!(
-                    session,
-                    error=?err,
-                    kind=%message_name(&msg),
-                    "server: flush failed"
-                );
-                break;
+            MumbleMessage::TextMessage(_) => {
+                tracing::debug!(session, kind=%message_name(&msg), "server: sending message");
             }
-            tracing::debug!(session, kind = %message_name(&msg), "server: message flushed to wire");
+            _ => {
+                tracing::debug!(session, kind=%message_name(&msg), "server: sending message");
+            }
         }
-        reg_state.unregister_conn(session).await;
-    });
-    (reader, tx, task)
+        if let Err(err) = write_message(&mut writer, &msg).await {
+            tracing::warn!(
+                session,
+                error=?err,
+                kind=%message_name(&msg),
+                "server: write failed"
+            );
+            break;
+        }
+        if let Err(err) = writer.flush().await {
+            tracing::warn!(
+                session,
+                error=?err,
+                kind=%message_name(&msg),
+                "server: flush failed"
+            );
+            break;
+        }
+        tracing::debug!(session, kind = %message_name(&msg), "server: message flushed to wire");
+    }
+    let _ = writer.shutdown().await;
 }
 
 fn message_name(msg: &MumbleMessage) -> &'static str {
@@ -694,7 +771,9 @@ fn message_name(msg: &MumbleMessage) -> &'static str {
         MumbleMessage::TextMessage(_) => "TextMessage",
         MumbleMessage::PermissionDenied(_) => "PermissionDenied",
         MumbleMessage::CodecVersion(_) => "CodecVersion",
+        MumbleMessage::PermissionQuery(_) => "PermissionQuery",
         MumbleMessage::VoiceTarget(_) => "VoiceTarget",
+        MumbleMessage::SuggestConfig(_) => "SuggestConfig",
         MumbleMessage::ServerConfig(_) => "ServerConfig",
         MumbleMessage::Unknown(_) => "Unknown",
     }
@@ -729,74 +808,22 @@ fn rand_nonce() -> [u8; 16] {
     n
 }
 
-async fn create_and_store_crypt(
-    session: super::state::SessionId,
-    state: &ServerState,
-) -> super::state::UdpCrypt {
-    let key = rand_nonce();
-    let server_nonce = rand_nonce();
-    let client_nonce = rand_nonce();
-    let c = super::state::UdpCrypt {
-        key,
-        server_nonce,
-        client_nonce,
-    };
-    state.set_crypt(session, c).await;
-    // Ensure UDP bound (best effort)
-    match state
-        .ensure_udp_bound(&state.cfg.bind_host, state.cfg.udp_bind_port)
+pub(super) async fn receive_udp(state: ServerState) -> io::Result<()> {
+    let socket = state
+        .udp_socket()
         .await
-    {
-        Ok(true) => spawn_udp_receiver(state.clone()),
-        Ok(false) => {}
-        Err(err) => tracing::warn!(error=?err, "failed to bind udp"),
-    }
-    c
-}
-
-pub(crate) fn spawn_udp_receiver(state: ServerState) {
-    let udp_handle = state.udp.clone();
-    tokio::spawn(async move {
-        let mut started = false;
-        loop {
-            // Wait for socket
-            let sock_opt = {
-                let guard = udp_handle.lock().await;
-                guard.clone()
-            };
-            if let Some(sock) = sock_opt {
-                if !started {
-                    tracing::info!("udp receiver started");
-                    started = true;
-                }
-                let mut buf = [0u8; 1500];
-                match sock.recv_from(&mut buf).await {
-                    Ok((n, addr)) => {
-                        if n == 0 {
-                            continue;
-                        }
-                        let data = buf[..n].to_vec();
-                        if let Err(err) =
-                            handle_udp_datagram(&state, Arc::clone(&sock), data, addr).await
-                        {
-                            tracing::debug!(
-                                error = ?err,
-                                addr = %addr,
-                                "server: udp datagram handling failed"
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(error=?err, "server: udp receive failed");
-                        break;
-                    }
-                }
-            } else {
-                // No socket yet
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        .ok_or_else(|| io::Error::other("UDP not bound"))?;
+    let mut buf = [0; 1500];
+    loop {
+        let (size, addr) = socket.recv_from(&mut buf).await?;
+        if size != 0 {
+            if let Err(err) =
+                handle_udp_datagram(&state, socket.clone(), buf[..size].to_vec(), addr).await
+            {
+                tracing::debug!(error=?err,"server: invalid datagram");
             }
         }
-    });
+    }
 }
 
 async fn handle_udp_datagram(
@@ -1029,7 +1056,7 @@ mod udp_resync_tests {
     #[tokio::test]
     async fn udp_decrypt_failure_requests_resync() {
         let cfg = ServerConfig::default();
-        let state = ServerState::new(cfg);
+        let state = ServerState::new(cfg).unwrap();
         let session = state.alloc_session().await;
         let (tx, mut rx) = mpsc::channel(1);
         state.register_conn(session, tx).await;
@@ -1070,7 +1097,7 @@ mod udp_probe_tests {
 
     fn default_state() -> ServerState {
         let cfg = crate::server::ServerConfig::default();
-        ServerState::new(cfg)
+        ServerState::new(cfg).unwrap()
     }
 
     async fn assert_no_udp_reply(sock: &UdpSocket) {
@@ -1194,7 +1221,7 @@ async fn process_udp_plain(
     addr: SocketAddr,
     metrics: VoiceMetrics,
 ) -> Result<(), String> {
-    if plain.is_empty() {
+    if !state.allow_datagram(session).await || plain.is_empty() {
         return Ok(());
     }
     match plain[0] {
@@ -1312,7 +1339,21 @@ async fn handle_udp_audio(
     if !crate::audio::valid_audio(&audio, payload.len()) {
         return Err("invalid client Audio".into());
     }
-    if !state.may_speak(session).await {
+    if (1..=30).contains(&target) {
+        let Some(user) = state.user_info(session).await else {
+            return Ok(());
+        };
+        if state
+            .permissions(session, user.channel_id)
+            .await
+            .unwrap_or(0)
+            & super::WHISPER
+            == 0
+        {
+            return Ok(());
+        }
+    }
+    if !state.may_speak(session).await || !state.allow_voice(session, payload.len() + 5).await {
         return Ok(());
     }
     audio.volume_adjustment = 0.;

@@ -60,7 +60,7 @@ async fn serve(config_path: &Path) -> Result<(), Box<dyn std::error::Error + Sen
     init_tracing();
     let config_str = fs::read_to_string(config_path)
         .map_err(|err| format!("failed to read config at {}: {err}", config_path.display()))?;
-    let cfg: ServerConfig = toml::from_str(&config_str)?;
+    let cfg = ServerConfig::from_toml_str(&config_str)?;
 
     let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
     let cert_path = resolve_path(config_dir, cfg.certificate.as_deref())
@@ -69,21 +69,21 @@ async fn serve(config_path: &Path) -> Result<(), Box<dyn std::error::Error + Sen
         .ok_or("private_key path missing from config")?;
     let tls = build_tls_config(&cert_path, &key_path)?;
 
-    tracing::info!(
-        config = %config_path.display(),
-        cert = %cert_path.display(),
-        key = %key_path.display(),
-        "starting mumblersd"
-    );
-
     let server = MumbleServer::new(cfg, tls);
     let shutdown = server.serve().await?;
 
-    tokio::signal::ctrl_c().await?;
-    tracing::info!("shutdown requested");
-    shutdown.shutdown();
-    // Give connections a moment to clean up
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    #[cfg(unix)]
+    let stop = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! { result=tokio::signal::ctrl_c()=>result, _=term.recv()=>Ok(()) }
+    };
+    #[cfg(not(unix))]
+    let stop = tokio::signal::ctrl_c();
+    tokio::select! {
+        signal=stop=>{signal?;shutdown.stop().await?;}
+        result=shutdown.wait()=>result?,
+    }
     Ok(())
 }
 
@@ -91,7 +91,17 @@ fn show_config(path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Syn
     println!("Config path: {}", path.display());
     if path.exists() {
         let contents = fs::read_to_string(path)?;
-        println!("{contents}");
+        let mut cfg = ServerConfig::from_toml_str(&contents)?;
+        for tokens in cfg.groups.values_mut() {
+            *tokens = vec!["[redacted]".into()];
+        }
+        if cfg.password.is_some() {
+            cfg.password = Some("[redacted]".into());
+        }
+        if cfg.private_key.is_some() {
+            cfg.private_key = Some("[redacted]".into());
+        }
+        println!("{}", toml::to_string_pretty(&cfg)?);
     } else {
         println!("Config file not found. Use `mumblersd config --init` to create one.");
     }
@@ -110,9 +120,13 @@ fn init_config(path: &Path, force: bool) -> Result<(), Box<dyn std::error::Error
     let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let cert_path = config_dir.join(DEFAULT_CERT_PATH);
     let key_path = config_dir.join(DEFAULT_KEY_PATH);
-    if force || !cert_path.exists() || !key_path.exists() {
-        generate_self_signed_cert(&cert_path, &key_path)?;
+    if !force && (cert_path.try_exists()? || key_path.try_exists()?) {
+        return Err(
+            "existing identity files; use a separate directory or explicitly replace with --force"
+                .into(),
+        );
     }
+    generate_self_signed_cert(&cert_path, &key_path, force)?;
 
     let cfg = ServerConfig {
         default_channel: "Lobby".to_string(),
@@ -154,7 +168,7 @@ fn init_config(path: &Path, force: bool) -> Result<(), Box<dyn std::error::Error
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, toml)?;
+    write_private(path, toml.as_bytes(), force)?;
     println!("Wrote config to {}", path.display());
     Ok(())
 }
@@ -195,6 +209,7 @@ fn build_tls_config(
 fn generate_self_signed_cert(
     cert_path: &Path,
     key_path: &Path,
+    force: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(parent) = cert_path.parent() {
         fs::create_dir_all(parent)?;
@@ -207,19 +222,27 @@ fn generate_self_signed_cert(
     let cert_pem = cert.serialize_pem()?;
     let key_pem = cert.serialize_private_key_pem();
 
-    write_file_if_changed(cert_path, cert_pem.as_bytes())?;
-    write_file_if_changed(key_path, key_pem.as_bytes())?;
+    write_private(cert_path, cert_pem.as_bytes(), force)?;
+    write_private(key_path, key_pem.as_bytes(), force)?;
     Ok(())
 }
 
-fn write_file_if_changed(path: &Path, contents: &[u8]) -> io::Result<()> {
-    if let Ok(existing) = fs::read(path) {
-        if existing == contents {
-            return Ok(());
-        }
+fn write_private(path: &Path, contents: &[u8], force: bool) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    let mut file = fs::File::create(path)?;
-    file.write_all(contents)
+    if !force {
+        return options.open(path)?.write_all(contents);
+    }
+    // Replace the directory entry, never truncate an existing symlink target.
+    let temp = path.with_extension(format!("tmp-{}", rand::random::<u64>()));
+    let mut file = options.open(&temp)?;
+    file.write_all(contents)?;
+    fs::rename(temp, path)
 }
 
 fn init_tracing() {

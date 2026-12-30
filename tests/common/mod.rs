@@ -100,3 +100,23 @@ pub async fn voice_peer(port: u16, name: &str) -> MumbleConnection {
         .unwrap();
     client
 }
+
+pub fn minimal_roster(session: u32) -> [mumblers::messages::MumbleMessage; 2] {
+    use mumblers::{
+        messages::MumbleMessage as Msg,
+        proto::mumble::{ChannelState, UserState},
+    };
+    [
+        Msg::ChannelState(ChannelState {
+            channel_id: Some(0),
+            name: Some("Root".into()),
+            ..Default::default()
+        }),
+        Msg::UserState(UserState {
+            session: Some(session),
+            name: Some("Local".into()),
+            channel_id: Some(0),
+            ..Default::default()
+        }),
+    ]
+}
